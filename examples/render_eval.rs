@@ -1211,14 +1211,20 @@ fn main() {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(200);
             for tol in [1e-2, 1e-4, 1e-6] {
-                let t = std::time::Instant::now();
+                // Best of several runs, to reduce timing noise.
+                let mut per_curve = f64::INFINITY;
                 let mut n = 0;
-                for _ in 0..reps {
-                    for hb in &curves {
-                        n += hb.cubics(tol).len();
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    n = 0;
+                    for _ in 0..reps {
+                        for hb in &curves {
+                            n += hb.cubics(tol).len();
+                        }
                     }
+                    per_curve =
+                        per_curve.min(t.elapsed().as_secs_f64() / (reps * curves.len()) as f64);
                 }
-                let per_curve = t.elapsed().as_secs_f64() / (reps * curves.len()) as f64;
                 println!(
                     "tol {tol:.0e}: {:.2} µs/curve, {} cubics/curve",
                     per_curve * 1e6,

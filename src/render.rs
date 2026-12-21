@@ -65,17 +65,71 @@ const MAX_PROBES: usize = 64;
 /// tolerance, to allow for probes slightly underestimating the true error.
 const SAFETY: f64 = 0.85;
 
+/// Predicted section lengths aim for this fraction of the error target, so
+/// that most first tries are accepted.
+const AIM: f64 = 0.8;
+
+/// When only growing a section, stop if it's predicted to be within this
+/// relative distance of the longest possible.
+const GROW_PRECISION: f64 = 0.1;
+
+/// A fit whose error clearly exceeds the target, by this factor, is
+/// rejected without probing further.
+const EARLY_REJECT: f64 = 2.0;
+
+/// Accuracy of the representation of position, relative to the tolerance.
+const DENSE_ACCURACY: f64 = 1e-3;
+
 /// Relative precision of the search for the longest section within tolerance.
 const SEARCH_PRECISION: f64 = 0.1;
 
 /// The shortest section (as a fraction of arc length) that will be subdivided.
 const MIN_SECTION: f64 = 1e-9;
 
+/// `cos(j k π / n)` for `j, k ≤ n`, for `n = CHEB_N` and `n = CHEB_N / 2`.
+type DctMatrices = (
+    [[f64; CHEB_N + 1]; CHEB_N + 1],
+    [[f64; CHEB_N / 2 + 1]; CHEB_N / 2 + 1],
+);
+
+fn dct_matrices() -> &'static DctMatrices {
+    static TABLE: OnceLock<DctMatrices> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let pi = std::f64::consts::PI;
+        (
+            core::array::from_fn(|j| {
+                core::array::from_fn(|k| ((j * k) as f64 * pi / CHEB_N as f64).cos())
+            }),
+            core::array::from_fn(|j| {
+                core::array::from_fn(|k| ((j * k) as f64 * pi / (CHEB_N / 2) as f64).cos())
+            }),
+        )
+    })
+}
+
 fn cos_table() -> &'static [f64; 2 * CHEB_N] {
     static TABLE: OnceLock<[f64; 2 * CHEB_N]> = OnceLock::new();
     TABLE.get_or_init(|| {
         core::array::from_fn(|m| (m as f64 * std::f64::consts::PI / CHEB_N as f64).cos())
     })
+}
+
+/// Chebyshev coefficients of the degree `N` interpolant through `f[k]` at
+/// `x_k = cos(kπ/N)`, given the matrix `m[j][k] = cos(jkπ/N)`. Entries past
+/// `N` are zero.
+fn cheb_coeffs<const N1: usize>(f: &[Vec2; N1], m: &[[f64; N1]; N1]) -> [Vec2; CHEB_N + 3] {
+    let n = N1 - 1;
+    let mut a = [Vec2::ZERO; CHEB_N + 3];
+    for (a_j, row) in a.iter_mut().zip(m) {
+        let mut sum = 0.5 * (f[0] * row[0] + f[n] * row[n]);
+        for k in 1..n {
+            sum += f[k] * row[k];
+        }
+        *a_j = sum * (2.0 / n as f64);
+    }
+    a[0] *= 0.5;
+    a[n] *= 0.5;
+    a
 }
 
 /// A Chebyshev representation of position on one panel.
@@ -86,31 +140,39 @@ struct Panel {
     z0: Vec2,
     /// Chebyshev coefficients (in `x ∈ [-1, 1]`) of position relative to `z0`.
     c: [Vec2; CHEB_N + 2],
+    /// Number of coefficients in use; the rest are negligible.
+    n: usize,
 }
 
 impl Panel {
-    fn new(params: &HyperbezParams, s0: f64, s1: f64, z0: Vec2) -> Self {
+    fn new(params: &HyperbezParams, s0: f64, s1: f64, z0: Vec2, eps: f64) -> Self {
         let hw = 0.5 * (s1 - s0);
         let mid = 0.5 * (s0 + s1);
         let cos = cos_table();
-        // Unit tangent at Chebyshev points x_k = cos(kπ/N).
-        let f: [Vec2; CHEB_N + 1] =
-            core::array::from_fn(|k| Vec2::from_angle(params.theta(mid + hw * cos[k])));
-        // Chebyshev coefficients of the interpolant, f = Σ a_j T_j.
-        let mut a = [Vec2::ZERO; CHEB_N + 3];
-        for (j, a_j) in a.iter_mut().enumerate().take(CHEB_N + 1) {
-            let mut sum = 0.5 * (f[0] + f[CHEB_N] * cos[(j * CHEB_N) % (2 * CHEB_N)]);
-            for (k, f_k) in f.iter().enumerate().take(CHEB_N).skip(1) {
-                sum += *f_k * cos[(j * k) % (2 * CHEB_N)];
-            }
-            *a_j = sum * (2.0 / CHEB_N as f64);
+        // Unit tangent at Chebyshev points x_k = cos(kπ/N), for N = CHEB_N.
+        // Those for N = CHEB_N / 2 are the even ones, so start with those.
+        let node = |k: usize| Vec2::from_angle(params.theta(mid + hw * cos[k]));
+        let mut f = [Vec2::ZERO; CHEB_N + 1];
+        for k in (0..=CHEB_N).step_by(2) {
+            f[k] = node(k);
         }
-        a[0] *= 0.5;
-        a[CHEB_N] *= 0.5;
+        let (m16, m8) = dct_matrices();
+        let mut n = CHEB_N / 2;
+        let f8: [Vec2; CHEB_N / 2 + 1] = core::array::from_fn(|k| f[2 * k]);
+        let mut a = cheb_coeffs(&f8, m8);
+        // Estimate the interpolation error from the trailing coefficients,
+        // conservatively, and refine if needed.
+        if 4.0 * hw * (a[n - 1].hypot() + a[n].hypot()) > eps {
+            for k in (1..CHEB_N).step_by(2) {
+                f[k] = node(k);
+            }
+            n = CHEB_N;
+            a = cheb_coeffs(&f, m16);
+        }
         // Integrate: C_1 = a_0 - a_2 / 2, C_k = (a_{k-1} - a_{k+1}) / 2k.
         let mut c = [Vec2::ZERO; CHEB_N + 2];
         c[1] = a[0] - 0.5 * a[2];
-        for k in 2..CHEB_N + 2 {
+        for k in 2..n + 2 {
             c[k] = (a[k - 1] - a[k + 1]) * (0.5 / k as f64);
         }
         // Choose the constant so the integral vanishes at x = -1, and scale
@@ -125,7 +187,19 @@ impl Panel {
             }
         }
         c[0] = c0;
-        Panel { s0, s1, z0, c }
+        // Drop trailing coefficients while their total is below eps, which
+        // bounds the error of doing so.
+        let mut n = n + 2;
+        let mut dropped = 0.0;
+        while n > 2 {
+            let m = c[n - 1].hypot();
+            if dropped + m > eps {
+                break;
+            }
+            dropped += m;
+            n -= 1;
+        }
+        Panel { s0, s1, z0, c, n }
     }
 
     /// Position at the end of the panel, relative to its start.
@@ -137,7 +211,7 @@ impl Panel {
         let x = (2.0 * s - self.s0 - self.s1) / (self.s1 - self.s0);
         // Clenshaw recurrence.
         let (mut b1, mut b2) = (Vec2::ZERO, Vec2::ZERO);
-        for c_k in self.c[1..].iter().rev() {
+        for c_k in self.c[1..self.n].iter().rev() {
             let b0 = *c_k + 2.0 * x * b1 - b2;
             b2 = b1;
             b1 = b0;
@@ -152,19 +226,25 @@ pub(crate) struct DenseCurve {
 }
 
 impl DenseCurve {
-    pub(crate) fn new(params: &HyperbezParams) -> Self {
+    /// Build the representation, accurate to about `eps` (plus 1e-13).
+    pub(crate) fn new(params: &HyperbezParams, eps: f64) -> Self {
         // Coarser than the panels used for quadrature, as Chebyshev
         // interpolation of this degree is still accurate to about 1e-13.
-        Self::with_panels(params, 2.5, 1.0)
+        Self::with_panels(params, 2.5, 1.0, eps)
     }
 
-    pub(crate) fn with_panels(params: &HyperbezParams, sing_ratio: f64, max_turn: f64) -> Self {
+    pub(crate) fn with_panels(
+        params: &HyperbezParams,
+        sing_ratio: f64,
+        max_turn: f64,
+        eps: f64,
+    ) -> Self {
         let mut edges = ArrayVec::<f64, MAX_EDGES>::new();
         params.panel_edges_with(0.0, 1.0, sing_ratio, max_turn, &mut edges);
         let mut panels = Vec::with_capacity(edges.len() - 1);
         let mut z = Vec2::ZERO;
         for w in edges.windows(2) {
-            let panel = Panel::new(params, w[0], w[1], z);
+            let panel = Panel::new(params, w[0], w[1], z, eps);
             z += panel.delta();
             panels.push(panel);
         }
@@ -479,6 +559,7 @@ fn fit_section_with(
     s0: f64,
     s1: f64,
     method: MidMethod,
+    reject_above: f64,
 ) -> (CubicBez, f64, bool) {
     let h = s1 - s0;
     let at = |u: f64| dense.eval(s0 + u * h).to_point();
@@ -498,13 +579,29 @@ fn fit_section_with(
         // No fallback across an inflection; the caller will shrink the section.
         return (CubicBez::new(z0, z0, p3, p3), f64::INFINITY, false);
     }
-    let mut probe_pts = ArrayVec::<(f64, Point), MAX_PROBES>::new();
+    let arc =
+        || midpoint_cubic(z0, p3, u, v, at(0.5)).unwrap_or_else(|| parabola_cubic(z0, p3, u, v));
+    let (c, um) = tangent.unwrap_or_else(|| (arc(), 0.5));
+    let d = c.deriv();
+    // Errors at the probes, plus the points where the error is known to
+    // vanish: the ends and the matched interior point.
+    let mut pts = ArrayVec::<(f64, f64), { MAX_PROBES + 3 }>::new();
+    pts.extend([(0.0, 0.0), (um, 0.0), (1.0, 0.0)]);
+    let probe = |t: f64, pts: &mut ArrayVec<(f64, f64), { MAX_PROBES + 3 }>| {
+        let e = probe_dist(&c, &d, at(t), t_guess(t, um));
+        pts.push((t, e));
+        e
+    };
+    // Cheap probes first, so that a clearly failing fit is rejected early.
+    let mut emax: f64 = 0.0;
     for &t in &PROBES {
-        probe_pts.push((t, at(t)));
+        emax = emax.max(probe(t, &mut pts));
+    }
+    if emax > reject_above {
+        return (c, emax, ok);
     }
     for &phi in &TURN_PROBES {
-        let t = solve_blend(params, s0, s1, phi);
-        probe_pts.push((t, at(t)));
+        emax = emax.max(probe(solve_blend(params, s0, s1, phi), &mut pts));
     }
     // Near a singularity of Q the error can be concentrated at a scale set by
     // the singularity's distance, so probe geometrically toward that end.
@@ -512,50 +609,34 @@ fn fit_section_with(
         for (end, dir) in [(s0, 1.0), (s1, -1.0)] {
             let dist = (x - end).hypot(y) / h;
             let mut t = GEOM_PROBE_START;
-            while t > dist && !probe_pts.is_full() {
-                let u = if dir > 0.0 { t } else { 1.0 - t };
-                probe_pts.push((u, at(u)));
+            while t > dist && !pts.is_full() {
+                emax = emax.max(probe(if dir > 0.0 { t } else { 1.0 - t }, &mut pts));
                 t *= 0.5;
             }
         }
     }
-    let probe_err = |c: &CubicBez, um: f64| {
-        let d = c.deriv();
-        // Errors at the probes, plus the points where the error is known to
-        // vanish: the ends and the matched interior point.
-        let mut pts = ArrayVec::<(f64, f64), { MAX_PROBES + 3 }>::new();
-        pts.extend([(0.0, 0.0), (um, 0.0), (1.0, 0.0)]);
-        for &(t, z) in &probe_pts {
-            pts.push((t, probe_dist(c, &d, z, t_guess(t, um))));
-        }
-        pts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let (i, &(_, emax)) = pts
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
-            .unwrap();
-        if i == 0 || i == pts.len() - 1 {
-            return emax;
-        }
-        // One more probe at the vertex of the parabola through the peak.
-        let ((x0, y0), (x1, y1), (x2, y2)) = (pts[i - 1], pts[i], pts[i + 1]);
-        let den = (x0 - x1) * (y1 - y2) - (x1 - x2) * (y0 - y1);
-        let num = (x0 - x1) * (x0 + x1) * (y1 - y2) - (x1 - x2) * (x1 + x2) * (y0 - y1);
-        let xv = 0.5 * num / den;
-        if !(xv > x0 && xv < x2) || (xv - x1).abs() < 1e-3 * (x2 - x0) {
-            return emax;
-        }
-        emax.max(probe_dist(c, &d, at(xv), t_guess(xv, um)))
-    };
-    let arc =
-        || midpoint_cubic(z0, p3, u, v, at(0.5)).unwrap_or_else(|| parabola_cubic(z0, p3, u, v));
-    let (c, err) = match (method, tangent) {
-        (_, Some((tc, um))) => (tc, probe_err(&tc, um)),
-        (_, None) => {
-            let ac = arc();
-            (ac, probe_err(&ac, 0.5))
-        }
-    };
+    if emax > reject_above {
+        return (c, emax, ok);
+    }
+    pts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let i = pts
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+        .unwrap()
+        .0;
+    if i == 0 || i == pts.len() - 1 {
+        return (c, emax, ok);
+    }
+    // One more probe at the vertex of the parabola through the peak.
+    let ((x0, y0), (x1, y1), (x2, y2)) = (pts[i - 1], pts[i], pts[i + 1]);
+    let den = (x0 - x1) * (y1 - y2) - (x1 - x2) * (y0 - y1);
+    let num = (x0 - x1) * (x0 + x1) * (y1 - y2) - (x1 - x2) * (x1 + x2) * (y0 - y1);
+    let xv = 0.5 * num / den;
+    if xv > x0 && xv < x2 && (xv - x1).abs() >= 1e-3 * (x2 - x0) {
+        emax = emax.max(probe_dist(&c, &d, at(xv), t_guess(xv, um)));
+    }
+    let err = emax;
     (c, err, ok)
 }
 
@@ -567,7 +648,7 @@ fn fit_section(
     s1: f64,
     method: MidMethod,
 ) -> (CubicBez, f64) {
-    let (c, err, _) = fit_section_with(params, dense, z0, s0, s1, method);
+    let (c, err, _) = fit_section_with(params, dense, z0, s0, s1, method, f64::INFINITY);
     (c, err)
 }
 
@@ -584,9 +665,9 @@ pub mod experimental {
         s1: f64,
         method: MidMethod,
     ) -> (CubicBez, f64, bool) {
-        let dense = DenseCurve::new(params);
+        let dense = DenseCurve::new(params, 0.0);
         let z0 = dense.eval(s0).to_point();
-        fit_section_with(params, &dense, z0, s0, s1, method)
+        fit_section_with(params, &dense, z0, s0, s1, method, f64::INFINITY)
     }
 
     /// Render the normalized curve; returns cubics and the number of
@@ -598,12 +679,19 @@ pub mod experimental {
     ) -> (Vec<CubicBez>, usize, usize) {
         let mut cubics = vec![];
         let (mut fits, mut fails) = (0, 0);
-        render_normalized(params, tol, method, |_, _, c| cubics.push(c), &mut |ok| {
-            fits += 1;
-            if !ok {
-                fails += 1;
-            }
-        });
+        render_normalized(
+            params,
+            tol,
+            method,
+            DENSE_ACCURACY,
+            |_, _, c| cubics.push(c),
+            &mut |ok| {
+                fits += 1;
+                if !ok {
+                    fails += 1;
+                }
+            },
+        );
         (cubics, fits, fails)
     }
 }
@@ -637,11 +725,13 @@ fn render_normalized(
     params: &HyperbezParams,
     tol: f64,
     method: MidMethod,
+    dense_accuracy: f64,
     mut f: impl FnMut(f64, f64, CubicBez),
     stats: &mut dyn FnMut(bool),
 ) {
-    let dense = DenseCurve::new(params);
+    let dense = DenseCurve::new(params, dense_accuracy * tol);
     let target = SAFETY * tol;
+    let aim_ln = AIM.ln();
     let mut z0 = Point::ZERO;
     for w in section_breaks(params, method != MidMethod::TangentS).windows(2) {
         let (big_a, big_b) = (w[0], w[1]);
@@ -653,6 +743,9 @@ fn render_normalized(
             // the shortest rejected one.
             let mut accepted: Option<(f64, CubicBez, f64)> = None;
             let mut rejected: Option<(f64, f64)> = None;
+            // The previous shortest rejected section, for estimating the
+            // local error exponent.
+            let mut rejected_prev: Option<(f64, f64)> = None;
             // Search for the longest section that meets the tolerance, using
             // the h⁶ error scaling to make steps.
             for _ in 0..40 {
@@ -669,9 +762,22 @@ fn render_normalized(
                     }
                     continue;
                 }
-                let (c, err, ok) = fit_section_with(params, &dense, z0, s, s1, method);
+                let (c, err, ok) =
+                    fit_section_with(params, &dense, z0, s, s1, method, EARLY_REJECT * target);
                 stats(ok);
                 let lerr = err.max(1e-300).ln();
+                if err.is_infinite() {
+                    // The fit across the inflection failed; end the section
+                    // there instead, rather than creeping up on it.
+                    if let Some(si) = params.inflection().filter(|&si| si > s && si < s1) {
+                        if rejected.is_none_or(|r| h_try < r.0) {
+                            rejected_prev = rejected;
+                            rejected = Some((h_try, lerr));
+                        }
+                        h = si - s;
+                        continue;
+                    }
+                }
                 if err <= target || h_try < MIN_SECTION {
                     if accepted.is_none_or(|a| h_try > a.0) {
                         accepted = Some((h_try, c, lerr));
@@ -680,9 +786,11 @@ fn render_normalized(
                         break;
                     }
                 } else if rejected.is_none_or(|r| h_try < r.0) {
+                    rejected_prev = rejected;
                     rejected = Some((h_try, lerr));
                 }
                 let lt = target.ln();
+                let lt_aim = lt + aim_ln;
                 h = match (accepted, rejected) {
                     (Some((ha, _, ea)), Some((hr, er))) => {
                         if hr / ha < 1.0 + SEARCH_PRECISION {
@@ -691,24 +799,40 @@ fn render_normalized(
                         // Interpolate log error against log length, staying
                         // well inside the bracket.
                         let (la, lr) = (ha.ln(), hr.ln());
-                        let x = if er > ea { (lt - ea) / (er - ea) } else { 0.5 };
+                        let x = if er > ea {
+                            (lt_aim - ea) / (er - ea)
+                        } else {
+                            0.5
+                        };
                         (la + x.clamp(0.2, 0.8) * (lr - la)).exp()
                     }
                     (Some((ha, _, ea)), None) => {
                         let grow = ((lt - ea) / 6.0).exp();
-                        if grow < 1.0 + SEARCH_PRECISION {
+                        if grow < 1.0 + GROW_PRECISION {
                             // Predicted to be within precision of the longest.
                             break;
                         }
-                        ha * grow.min(2.0)
+                        ha * ((lt_aim - ea) / 6.0)
+                            .exp()
+                            .clamp(1.0 + SEARCH_PRECISION, 2.0)
                     }
-                    (None, Some((hr, er))) => hr * ((lt - er) / 6.0).exp().clamp(0.3, 0.9),
+                    (None, Some((hr, er))) => {
+                        // Long sections often have error growing slower than
+                        // h⁶, so estimate the exponent when possible.
+                        let p = match rejected_prev {
+                            Some((h2, e2)) if e2.is_finite() && er.is_finite() && h2 > hr => {
+                                ((e2 - er) / (h2 / hr).ln()).clamp(2.0, 8.0)
+                            }
+                            _ => 6.0,
+                        };
+                        hr * ((lt_aim - er) / p).exp().clamp(0.05, 0.9)
+                    }
                     (None, None) => unreachable!(),
                 }
                 .min(big_b - s);
             }
             let next_guess =
-                accepted.map(|a| a.0 * ((target.ln() - a.2) / 6.0).exp().clamp(1.0, 2.0));
+                accepted.map(|a| a.0 * ((target.ln() + aim_ln - a.2) / 6.0).exp().clamp(0.7, 2.0));
             let (h_acc, c) = accepted.map(|a| (a.0, a.1)).unwrap_or_else(|| {
                 // Not expected, but guarantee progress.
                 let s1 = (s + h).min(big_b);
@@ -769,6 +893,7 @@ impl Hyperbezier {
             self.params(),
             accuracy / len,
             MidMethod::TangentS,
+            DENSE_ACCURACY,
             |_, _, c| {
                 let mut c = a * c;
                 if first {
@@ -826,7 +951,7 @@ mod tests {
             let (mut worst, mut panels) = (0.0f64, 0);
             for _ in 0..300 {
                 let p = random_params_in(&mut rng, -10.0, 5.0);
-                let dense = DenseCurve::with_panels(&p, ratio, turn);
+                let dense = DenseCurve::with_panels(&p, ratio, turn, 0.0);
                 panels += dense.panels.len();
                 for i in 0..=200 {
                     let s = i as f64 / 200.0;
@@ -841,11 +966,28 @@ mod tests {
     }
 
     #[test]
+    fn dense_accuracy_eps() {
+        let mut rng = Rng::new(13);
+        for eps in [1e-5, 1e-8] {
+            let mut worst: f64 = 0.0;
+            for _ in 0..100 {
+                let p = random_params_in(&mut rng, -10.0, 5.0);
+                let dense = DenseCurve::new(&p, eps);
+                for i in 0..=100 {
+                    let s = i as f64 / 100.0;
+                    worst = worst.max((dense.eval(s) - p.integrate(s)).hypot());
+                }
+            }
+            assert!(worst < eps, "eps {eps:e}: err {worst:e}");
+        }
+    }
+
+    #[test]
     fn dense_matches_integrate() {
         let mut rng = Rng::new(10);
         for _ in 0..100 {
             let p = random_params_in(&mut rng, -10.0, 5.0);
-            let dense = DenseCurve::new(&p);
+            let dense = DenseCurve::new(&p, 0.0);
             for s in [0.0, 0.01, 0.37, 0.5, 0.99, 1.0] {
                 let err = (dense.eval(s) - p.integrate(s)).hypot();
                 assert!(err < 1e-12, "{p:?} s={s} err {err:e}");
@@ -922,12 +1064,14 @@ mod stress_tests {
         let mut rng = Rng::new(99);
         let (mut worst, mut n_over, mut total) = (0.0f64, 0, 0);
         let mut cubics_total = 0;
+        let mut per_tol = [0usize; 3];
         for _ in 0..400 {
             let p = random_params_in(&mut rng, -10.0, 5.0);
             let hb = Hyperbezier::from_points_params(p, Point::ZERO, p.integrate(1.0).to_point());
-            for tol in [1e-2, 1e-4, 1e-6] {
+            for (ti, tol) in [1e-2, 1e-4, 1e-6].into_iter().enumerate() {
                 let cubics = hb.cubics(tol);
                 cubics_total += cubics.len();
+                per_tol[ti] += cubics.len();
                 let mut err: f64 = 0.0;
                 for i in 0..=2000 {
                     let z = hb.eval(i as f64 / 2000.0);
@@ -962,6 +1106,8 @@ mod stress_tests {
                 worst = worst.max(r);
             }
         }
-        println!("worst {worst:.3} over {n_over}/{total} cubics {cubics_total}");
+        println!(
+            "worst {worst:.3} over {n_over}/{total} cubics {cubics_total} per tol {per_tol:?}"
+        );
     }
 }
