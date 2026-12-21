@@ -151,6 +151,19 @@ impl HyperbezParams {
     /// make corner-like curves, which have solutions only for some pairs of
     /// angles.
     pub fn from_angles(q0: f64, q1: f64, th0: f64, th1: f64) -> Option<Self> {
+        Self::solve_angles(q0, q1, th0, th1, None).map(|(p, _)| p)
+    }
+
+    /// As [`from_angles`](Self::from_angles), but starting from a nearby
+    /// solution if one is given, and also returning the chord vector of the
+    /// normalized curve.
+    pub(crate) fn solve_angles(
+        q0: f64,
+        q1: f64,
+        th0: f64,
+        th1: f64,
+        near: Option<&HyperbezParams>,
+    ) -> Option<(Self, Vec2)> {
         let (r0, r1) = (q0.sqrt(), q1.sqrt());
         let dth = th1 - th0;
         // The numerators with total turn dth form a line, parametrized as
@@ -173,7 +186,7 @@ impl HyperbezParams {
         };
         // Reject curves that loop around in the interior, with the tangent
         // angle making an excursion of a whole turn.
-        let accept = |x: f64| {
+        let accept = |(x, chord): (f64, Vec2)| {
             let p = at(x);
             if let Some(si) = p.inflection() {
                 let ex = p.theta(si);
@@ -181,8 +194,17 @@ impl HyperbezParams {
                     return None;
                 }
             }
-            Some(p)
+            Some((p, chord))
         };
+        if let Some(near) = near {
+            // The value of x for the nearby numerators, as a compromise
+            // between matching each end.
+            let x = 0.5 * ((near.n0() - dth) / r0 + (dth - near.n1()) / r1);
+            let mut nodes = Nodes::new(&solver, &at(x));
+            if let Some(result) = solver.solve(&mut nodes, &at, x).and_then(accept) {
+                return Some(result);
+            }
+        }
         // The initial guess is the small angle approximation, in which the
         // chord angle is the mean tangent angle. This is accurate enough that
         // Newton iteration rarely fails to converge when there's a solution.
@@ -232,8 +254,8 @@ impl Nodes {
 
 impl AngleSolver {
     /// The error in the start tangent angle, as determined by the chord,
-    /// and its derivative with respect to `x`.
-    fn residual(&self, nodes: &Nodes, x: f64) -> Option<(f64, f64)> {
+    /// its derivative with respect to `x`, and the chord.
+    fn residual(&self, nodes: &Nodes, x: f64) -> Option<(f64, f64, Vec2)> {
         let mut z = Vec2::ZERO;
         let mut dz = Vec2::ZERO;
         for &(w, th_c, th_x) in &nodes.nodes {
@@ -243,13 +265,13 @@ impl AngleSolver {
         }
         let len2 = z.hypot2();
         // The derivative of the chord angle is Im(i dz / z).
-        (len2 > 1e-24).then(|| (wrap_angle(z.atan2() + self.th0), dz.dot(z) / len2))
+        (len2 > 1e-24).then(|| (wrap_angle(z.atan2() + self.th0), dz.dot(z) / len2, z))
     }
 
     /// Newton iteration from `x`, with backtracking so the residual
     /// decreases.
     fn newton(&self, nodes: &Nodes, mut x: f64) -> Option<f64> {
-        let (mut r, mut dr) = self.residual(nodes, x)?;
+        let (mut r, mut dr, _) = self.residual(nodes, x)?;
         for _ in 0..30 {
             if r.abs() < 1e-13 {
                 break;
@@ -265,7 +287,7 @@ impl AngleSolver {
                     lambda *= 0.5;
                     continue;
                 }
-                if let Some((rn, drn)) = self.residual(nodes, x_new) {
+                if let Some((rn, drn, _)) = self.residual(nodes, x_new) {
                     if rn.abs() < r.abs() {
                         x = x_new;
                         (r, dr) = (rn, drn);
@@ -279,23 +301,25 @@ impl AngleSolver {
     }
 
     /// Solve from `x`, refining the quadrature panels until they suit the
-    /// solution.
+    /// solution. Returns `x` and the chord.
     fn solve(
         &self,
         nodes: &mut Nodes,
         at: &impl Fn(f64) -> HyperbezParams,
         mut x: f64,
-    ) -> Option<f64> {
+    ) -> Option<(f64, Vec2)> {
         for _ in 0..4 {
             x = self.newton(nodes, x)?;
             let refined = Nodes::new(self, &at(x));
             let same = refined.edges == nodes.edges;
             *nodes = refined;
-            if same || self.residual(nodes, x)?.0.abs() <= 1e-12 {
-                return Some(x);
+            let (r, _, chord) = self.residual(nodes, x)?;
+            if same || r.abs() <= 1e-12 {
+                return Some((x, chord));
             }
         }
-        self.newton(nodes, x)
+        x = self.newton(nodes, x)?;
+        Some((x, self.residual(nodes, x)?.2))
     }
 }
 
