@@ -467,9 +467,7 @@ impl Hyperbezier {
         Vec2::new(s.x * uv.x - s.y * uv.y, s.x * uv.y + s.y * uv.x)
     }
 
-    /// The angle of the chord in the normalized frame, relative to the start
-    /// tangent, combined with world rotation: the world angle of the start
-    /// tangent.
+    /// The world tangent angle at the start.
     pub fn start_angle(&self) -> f64 {
         self.scale_rot.atan2()
     }

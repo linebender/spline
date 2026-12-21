@@ -11,7 +11,6 @@
 //! [research spline]: https://github.com/raphlinus/spline-research
 
 pub mod hyperbezier;
-#[doc(hidden)]
-pub mod render;
+mod render;
 
 pub use hyperbezier::{HyperbezParams, Hyperbezier};

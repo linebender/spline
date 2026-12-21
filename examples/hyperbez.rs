@@ -1,4 +1,4 @@
-use kurbo::{fit_to_bezpath, ParamCurve, Point};
+use kurbo::{ParamCurve, Point};
 use spline::{HyperbezParams, Hyperbezier};
 
 fn main() {
@@ -7,8 +7,8 @@ fn main() {
     let p1 = Point::new(300., 200.);
     let hb = Hyperbezier::from_points_params(params, p0, p1);
     println!("{hb:?}");
-    let p = fit_to_bezpath(&hb, 1.0);
+    let p = hb.render(1.0);
     println!("{}", p.to_svg());
-    let p = fit_to_bezpath(&hb.subsegment(0.1..0.8), 1.0);
+    let p = hb.subsegment(0.1..0.8).render(1.0);
     println!("{}", p.to_svg());
 }
