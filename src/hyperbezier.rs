@@ -123,6 +123,18 @@ pub(crate) const MAX_EDGES: usize = 256;
 const MIN_PANEL: f64 = 1e-13;
 
 impl HyperbezParams {
+    /// A straight line.
+    pub(crate) const LINE: Self = HyperbezParams {
+        q0: 1.0,
+        q1: 1.0,
+        n0: 0.0,
+        n1: 0.0,
+        r0: 1.0,
+        r1: 1.0,
+        sigma: 2.0,
+        delta: 0.0,
+    };
+
     /// Create parameters in the normalized gauge.
     ///
     /// `q0` and `q1` must be positive. They are the values of the denominator

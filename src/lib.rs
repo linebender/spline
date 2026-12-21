@@ -13,8 +13,10 @@
 mod handles;
 pub mod hyperbezier;
 mod render;
+mod spec;
 mod spline;
 
 pub use handles::Handles;
 pub use hyperbezier::{HyperbezParams, Hyperbezier};
+pub use spec::{Element, SplineSpec};
 pub use spline::Spline;

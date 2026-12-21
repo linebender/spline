@@ -8,6 +8,10 @@
 //! are then adjusted, one knot at a time as in Hobby's spline, until the
 //! curvature is continuous at every knot.
 //!
+//! The solver is shared with [`SplineSpec`](crate::SplineSpec), where some
+//! ends of segments have their angle, and possibly their tension, set
+//! instead, and the unknown at a knot may be the tension of one end.
+//!
 //! The rules setting the tension from the angles ([`pole_axis`],
 //! [`alignment`] and [`s9_weights`]) are ported from the reference
 //! implementation of S9, at <https://github.com/aurimasg/splines>, which
@@ -50,7 +54,7 @@ const TENSION_GAIN: f64 = 3.0;
 const ANGLE_MARGIN: f64 = 1e-4;
 
 /// Maximum number of sweeps over the knots.
-const MAX_SWEEPS: usize = 80;
+const MAX_SWEEPS: usize = 40;
 
 /// The sweeps stop when no knot's angle changes by more than this.
 const CONVERGED: f64 = 1e-10;
@@ -72,11 +76,22 @@ const MAX_NEWTON_TRIES: usize = 3;
 /// Newton iteration that stalls is still accepted below this error.
 const NEWTON_STALLED: f64 = 1e-9;
 
-/// The largest change in any angle in one Newton step.
+/// The range of the adjustment to `ln q` from its S9 value, at an automatic
+/// end where the tension is solved for continuous curvature.
+const TENSION_LO: f64 = -2.0;
+const TENSION_HI: f64 = 1.5;
+
+/// The fraction of the change in a tension taken in each sweep.
+const TENSION_DAMPING: f64 = 0.5;
+
+/// The sweeps stop after this many without reducing the error.
+const MAX_STALLED_SWEEPS: usize = 4;
+
+/// The largest change in any unknown in one Newton step.
 const MAX_NEWTON_STEP: f64 = 0.5;
 
 /// Wrap an angle to `[-π, π]`.
-fn wrap(th: f64) -> f64 {
+pub(crate) fn wrap(th: f64) -> f64 {
     th - 2.0 * PI * (th / (2.0 * PI)).round()
 }
 
@@ -120,37 +135,83 @@ fn tension(w: f64) -> f64 {
 
 /// A solved segment, in the frame of its chord.
 #[derive(Clone, Copy)]
-struct Segment {
-    params: HyperbezParams,
+pub(crate) struct Segment {
+    pub(crate) params: HyperbezParams,
     /// Curvature at the start and end, for a chord of unit length.
     k0: f64,
     k1: f64,
 }
 
+/// The rule for the value of the denominator at one end of a segment, in
+/// the normalized gauge.
+#[derive(Clone, Copy)]
+enum Tension {
+    /// From the S9 rules.
+    S9,
+    /// The S9 value, scaled by a factor.
+    Scaled(f64),
+    /// A fixed value.
+    Fixed(f64),
+}
+
+impl Tension {
+    /// Move toward the S9 value (for a scaled tension) or 1 (for a fixed
+    /// one), in log space, keeping the fraction `f` of the difference.
+    fn relax(self, f: f64) -> Self {
+        match self {
+            Tension::S9 => Tension::S9,
+            Tension::Scaled(s) => Tension::Scaled(s.powf(f)),
+            Tension::Fixed(q) => Tension::Fixed(q.powf(f)),
+        }
+    }
+
+    fn apply(self, s9: f64) -> f64 {
+        match self {
+            Tension::S9 => s9,
+            Tension::Scaled(f) => s9 * f,
+            Tension::Fixed(q) => q,
+        }
+    }
+}
+
 impl Segment {
     /// Solve the segment with tangent angles `alpha` at the start and `beta`
-    /// at the end, as for [`s9_weights`], optionally starting from a nearby
-    /// solution.
-    fn solve(alpha: f64, beta: f64, near: Option<&Segment>) -> Option<Self> {
-        let (w0, w1) = s9_weights(alpha, beta);
-        let denom = HyperbezParams::from_bernstein(tension(w0), 1.0, tension(w1), 0.0, 0.0);
-        let (params, chord) = HyperbezParams::solve_angles(
-            denom.q0(),
-            denom.q1(),
-            alpha,
-            -beta,
-            near.map(|s| &s.params),
-        )?;
+    /// at the end, as for [`s9_weights`], and the given rules for the values
+    /// of the denominator there, optionally starting from a nearby solution.
+    ///
+    /// If `check` is set, segments that wind around or are very long for
+    /// their chord are rejected, which keeps the solve for the knot angles
+    /// to well shaped curves.
+    fn solve(
+        alpha: f64,
+        beta: f64,
+        q0: Tension,
+        q1: Tension,
+        near: Option<&Segment>,
+        check: bool,
+    ) -> Option<Self> {
+        let (q0, q1) = match (q0, q1) {
+            (Tension::Fixed(q0), Tension::Fixed(q1)) => (q0, q1),
+            _ => {
+                let (w0, w1) = s9_weights(alpha, beta);
+                let denom = HyperbezParams::from_bernstein(tension(w0), 1.0, tension(w1), 0.0, 0.0);
+                (q0.apply(denom.q0()), q1.apply(denom.q1()))
+            }
+        };
+        let (params, chord) =
+            HyperbezParams::solve_angles(q0, q1, alpha, -beta, near.map(|s| &s.params))?;
         // The ratio of chord to arc length.
         let ratio = chord.hypot();
         // Reject segments that wind around, with the tangent more than a
         // half turn from the chord, or that are very long for their chord.
-        if ratio <= 0.3 {
-            return None;
-        }
-        if let Some(si) = params.inflection() {
-            if (alpha + params.theta(si)).abs() > PI {
+        if check {
+            if ratio <= 0.3 {
                 return None;
+            }
+            if let Some(si) = params.inflection() {
+                if (alpha + params.theta(si)).abs() > PI {
+                    return None;
+                }
             }
         }
         Some(Segment {
@@ -158,6 +219,20 @@ impl Segment {
             k0: params.curvature(0.0) * ratio,
             k1: params.curvature(1.0) * ratio,
         })
+    }
+
+    /// Solve a segment whose angles are all set, without the checks of
+    /// [`solve`](Self::solve). Where the tensions given have no solution,
+    /// bring them toward their S9 values or an Euler spiral until there is
+    /// one.
+    fn solve_relaxed(alpha: f64, beta: f64, q0: Tension, q1: Tension) -> Option<Self> {
+        [1.0, 0.75, 0.5, 0.25, 0.0]
+            .iter()
+            .find_map(|&f| Segment::solve(alpha, beta, q0.relax(f), q1.relax(f), None, false))
+            .or_else(|| {
+                let euler = Tension::Fixed(1.0);
+                Segment::solve(alpha, beta, euler, euler, None, false)
+            })
     }
 }
 
@@ -261,20 +336,38 @@ impl Spline {
     fn solve_from_current(&mut self) -> bool {
         self.segments.clear();
         self.residual = f64::INFINITY;
-        let closed = self.closed && self.knots.len() >= 3;
-        let Some(mut solver) = Solver::new(&self.knots, closed) else {
+        let n = self.knots.len();
+        let closed = self.closed && n >= 3;
+        let n_seg = if closed { n } else { n.saturating_sub(1) };
+        let specs = (0..n_seg)
+            .map(|j| {
+                let start = if closed || j > 0 {
+                    End::Knot
+                } else {
+                    End::Free
+                };
+                let end = if closed || j + 1 < n_seg {
+                    End::Knot
+                } else {
+                    End::Free
+                };
+                SegSpec::Curve(start, end)
+            })
+            .collect();
+        let Some(mut solver) = Solver::new(&self.knots, closed, specs) else {
             self.angles.clear();
             return false;
         };
-        let warm = self.angles.len() == self.knots.len();
+        let warm = self.angles.len() == n;
         solver.solve(warm.then_some(&self.angles[..]));
-        self.angles.clear();
-        self.angles.extend_from_slice(&solver.phi);
+        self.angles = (0..n).map(|i| solver.knot_angle(i)).collect();
         let Some(segments) = solver.segments.iter().copied().collect::<Option<Vec<_>>>() else {
             return false;
         };
+        if solver.inexact() {
+            return false;
+        }
         self.residual = solver.residual();
-        let n = self.knots.len();
         self.segments = segments
             .iter()
             .enumerate()
@@ -301,25 +394,95 @@ impl Spline {
     }
 }
 
-/// The state of the solve for the knot tangent angles.
-struct Solver {
+/// How the tangent angle and the tension are set at one end of a curve
+/// segment.
+///
+/// Angles are world tangent angles, and tensions are `ln q` with `q` the
+/// value of the denominator at that end, in the normalized gauge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum End {
+    /// The angle is the unknown at the knot, and the tension is from the S9
+    /// rules.
+    Knot,
+    /// A fixed angle, with the tension from the S9 rules.
+    Angle(f64),
+    /// A fixed angle and tension, as from a control handle.
+    Handle { angle: f64, ln_q: f64 },
+    /// A fixed angle, with the tension the S9 value adjusted by the unknown
+    /// at the knot, which is added to `ln q`.
+    Tension(f64),
+    /// The angle is set from that at the other end by the S9 end rule, and
+    /// the tension is from the S9 rules.
+    Free,
+}
+
+impl End {
+    /// Whether this end depends on the unknown at its knot.
+    fn uses_unknown(self) -> bool {
+        matches!(self, End::Knot | End::Tension(_))
+    }
+}
+
+/// The specification of one segment for [`Solver`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SegSpec {
+    Line,
+    Curve(End, End),
+}
+
+/// The kind of unknown at a knot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unknown {
+    None,
+    /// The tangent angle, with automatic ends on both sides.
+    Angle,
+    /// The tension of the automatic end on one side, when the angle is set
+    /// by a handle on the other.
+    Tension,
+}
+
+/// A straight segment.
+const LINE: Segment = Segment {
+    params: HyperbezParams::LINE,
+    k0: 0.0,
+    k1: 0.0,
+};
+
+/// The state of the solve for the unknowns at the knots.
+///
+/// There is at most one unknown at each knot, and the equation for it is
+/// that the curvature is continuous there.
+pub(crate) struct Solver {
     n: usize,
     closed: bool,
     /// Chord angle and length of each segment.
     ang: Vec<f64>,
     len: Vec<f64>,
-    /// Tangent angle at each knot.
-    phi: Vec<f64>,
-    segments: Vec<Option<Segment>>,
+    specs: Vec<SegSpec>,
+    unknown: Vec<Unknown>,
+    /// The unknown at each knot: a tangent angle or a tension. Values at
+    /// knots without an unknown are unused.
+    pub(crate) x: Vec<f64>,
+    pub(crate) segments: Vec<Option<Segment>>,
+    /// World angles of the [`End::Free`] ends of each segment, held fixed
+    /// during a sweep when `frozen` is set.
+    free: Vec<[f64; 2]>,
+    frozen: bool,
+    inexact: bool,
 }
 
 impl Solver {
-    fn new(knots: &[Point], closed: bool) -> Option<Self> {
+    /// Set up the solve, with one spec per segment: `knots.len()` of them if
+    /// closed, one fewer if not.
+    ///
+    /// Returns `None` if two adjacent knots coincide, or a segment with both
+    /// ends set by handles has no solution.
+    pub(crate) fn new(knots: &[Point], closed: bool, specs: Vec<SegSpec>) -> Option<Self> {
         let n = knots.len();
-        if n < 2 {
+        let n_seg = specs.len();
+        if n < 2 || n_seg != if closed { n } else { n - 1 } {
             return None;
         }
-        let n_seg = if closed { n } else { n - 1 };
         let mut ang = Vec::with_capacity(n_seg);
         let mut len = Vec::with_capacity(n_seg);
         for j in 0..n_seg {
@@ -330,83 +493,204 @@ impl Solver {
             ang.push(d.atan2());
             len.push(d.hypot());
         }
-        Some(Solver {
+        let mut solver = Solver {
             n,
             closed,
             ang,
             len,
-            phi: vec![0.0; n],
+            specs,
+            unknown: vec![Unknown::None; n],
+            x: vec![0.0; n],
             segments: vec![None; n_seg],
-        })
+            free: vec![[0.0; 2]; n_seg],
+            frozen: false,
+            inexact: false,
+        };
+        for i in 0..n {
+            let (Some(jp), Some(jn)) = (solver.seg_before(i), solver.seg_after(i)) else {
+                continue;
+            };
+            let (SegSpec::Curve(_, before), SegSpec::Curve(after, _)) =
+                (solver.specs[jp], solver.specs[jn])
+            else {
+                continue;
+            };
+            solver.unknown[i] = match (before, after) {
+                (End::Knot, End::Knot) => Unknown::Angle,
+                (End::Tension(_), _) | (_, End::Tension(_)) => Unknown::Tension,
+                _ => Unknown::None,
+            };
+        }
+        for j in 0..n_seg {
+            match solver.specs[j] {
+                SegSpec::Line => solver.segments[j] = Some(LINE),
+                SegSpec::Curve(End::Handle { .. }, End::Handle { .. }) => {
+                    // Fixed by its handles.
+                    let (alpha, beta, q0, q1) = solver.end_params(j);
+                    solver.segments[j] = Some(Segment::solve_relaxed(alpha, beta, q0, q1)?);
+                }
+                _ => (),
+            }
+        }
+        Some(solver)
     }
 
     fn n_seg(&self) -> usize {
         self.ang.len()
     }
 
-    /// The segment before knot `i`, if any.
-    fn seg_before(&self, i: usize) -> usize {
-        (i + self.n_seg() - 1) % self.n_seg()
+    /// The segment ending at knot `i`, if any.
+    fn seg_before(&self, i: usize) -> Option<usize> {
+        (self.closed || i > 0).then(|| (i + self.n_seg() - 1) % self.n_seg())
     }
 
-    /// Solve segment `j` for the current knot angles.
+    /// The segment starting at knot `i`, if any.
+    fn seg_after(&self, i: usize) -> Option<usize> {
+        (i < self.n_seg()).then_some(i)
+    }
+
+    /// The kinds of unknowns at the knots.
+    pub(crate) fn unknowns(&self) -> &[Unknown] {
+        &self.unknown
+    }
+
+    /// The tangent angles of curve segment `j`, relative to the chord, as for
+    /// [`s9_weights`], and the rules for the values of the denominator at its
+    /// ends.
+    fn end_params(&self, j: usize) -> (f64, f64, Tension, Tension) {
+        let k = (j + 1) % self.n;
+        let SegSpec::Curve(start, end) = self.specs[j] else {
+            return (0.0, 0.0, Tension::S9, Tension::S9);
+        };
+        let angle = |e: End, i: usize, side: usize| match e {
+            End::Knot => Some(self.x[i]),
+            End::Angle(a) | End::Handle { angle: a, .. } | End::Tension(a) => Some(a),
+            End::Free => self.frozen.then(|| self.free[j][side]),
+        };
+        let q = |e: End, i: usize| match e {
+            End::Handle { ln_q, .. } => Tension::Fixed(ln_q.exp()),
+            End::Tension(_) => Tension::Scaled(self.x[i].exp()),
+            _ => Tension::S9,
+        };
+        let alpha = angle(start, j, 0).map(|a| wrap(a - self.ang[j]));
+        let beta = angle(end, k, 1).map(|a| wrap(self.ang[j] - a));
+        let (alpha, beta) = match (alpha, beta) {
+            (Some(a), Some(b)) => (a, b),
+            (Some(a), None) => (a, 0.5 * (2.0 * a).sin()),
+            (None, Some(b)) => (0.5 * (2.0 * b).sin(), b),
+            (None, None) => (0.0, 0.0),
+        };
+        (alpha, beta, q(start, j), q(end, k))
+    }
+
+    /// Solve segment `j` for the current unknowns.
     fn solve_segment(&self, j: usize) -> Option<Segment> {
-        let alpha = wrap(self.phi[j] - self.ang[j]);
-        let beta = wrap(self.ang[j] - self.phi[(j + 1) % self.n]);
-        Segment::solve(alpha, beta, self.segments[j].as_ref())
-    }
-
-    /// Set the angles at the ends of an open spline, as in S9.
-    fn end_rule(&mut self) {
-        let n = self.n;
-        if self.closed {
-            return;
-        }
-        if n == 2 {
-            self.phi[0] = self.ang[0];
-            self.phi[1] = self.ang[0];
-            return;
-        }
-        let last = self.n_seg() - 1;
-        let b0 = wrap(self.ang[0] - self.phi[1]);
-        self.phi[0] = self.ang[0] + 0.5 * (2.0 * b0).sin();
-        let a1 = wrap(self.phi[n - 2] - self.ang[last]);
-        self.phi[n - 1] = self.ang[last] - 0.5 * (2.0 * a1).sin();
-    }
-
-    fn solve(&mut self, warm: Option<&[f64]>) {
-        let n = self.n;
-        match warm {
-            Some(phi) => self.phi.copy_from_slice(phi),
-            None => {
-                // Bisect the chord angles at each knot.
-                for i in 0..n {
-                    self.phi[i] = if !self.closed && i == 0 {
-                        self.ang[0]
-                    } else if !self.closed && i == n - 1 {
-                        self.ang[n - 2]
-                    } else {
-                        let a = self.ang[self.seg_before(i)];
-                        a + 0.5 * wrap(self.ang[i % self.n_seg()] - a)
-                    };
+        match self.specs[j] {
+            SegSpec::Line => Some(LINE),
+            SegSpec::Curve(End::Handle { .. }, End::Handle { .. }) => self.segments[j],
+            SegSpec::Curve(start, end) => {
+                let (alpha, beta, q0, q1) = self.end_params(j);
+                let near = self.segments[j].as_ref();
+                if start == End::Knot || end == End::Knot {
+                    Segment::solve(alpha, beta, q0, q1, near, true)
+                } else {
+                    // The angles are all set, so there's no search to steer.
+                    Segment::solve(alpha, beta, q0, q1, near, false)
+                        .or_else(|| Segment::solve_relaxed(alpha, beta, q0, q1))
                 }
             }
         }
-        self.end_rule();
+    }
+
+    /// The world tangent angle at knot `i`, for the current unknowns.
+    pub(crate) fn knot_angle(&self, i: usize) -> f64 {
+        match self.seg_after(i) {
+            Some(j) => self.ang[j] + self.end_params(j).0,
+            None => {
+                let j = self.n_seg() - 1;
+                self.ang[j] - self.end_params(j).1
+            }
+        }
+    }
+
+    /// Set the held angles of the free ends from the current unknowns.
+    fn update_free(&mut self) {
+        self.frozen = false;
+        for j in 0..self.n_seg() {
+            let (alpha, beta, _, _) = self.end_params(j);
+            self.free[j] = [self.ang[j] + alpha, self.ang[j] - beta];
+        }
+    }
+
+    /// Solve for the unknowns, starting from the given values, or afresh.
+    pub(crate) fn solve(&mut self, warm: Option<&[f64]>) {
+        if warm.is_some() || !self.unknown.contains(&Unknown::Tension) {
+            self.solve_from(warm);
+            return;
+        }
+        // Afresh, first solve the angles with the tensions at their S9
+        // values, which gives a good start for solving all the unknowns.
+        let unknown = self.unknown.clone();
+        for u in &mut self.unknown {
+            if *u == Unknown::Tension {
+                *u = Unknown::None;
+            }
+        }
+        self.solve_from(None);
+        self.unknown = unknown;
+        let (x, resid) = (self.x.clone(), self.consistent_residual());
+        self.solve_from(Some(&x));
+        if self.consistent_residual() > resid {
+            self.x = x;
+            self.finish_segments();
+        }
+    }
+
+    fn solve_from(&mut self, warm: Option<&[f64]>) {
+        let n = self.n;
+        match warm {
+            Some(x) => self.x.copy_from_slice(x),
+            None => {
+                // Bisect the chord angles at each knot.
+                for i in 0..n {
+                    if self.unknown[i] == Unknown::Angle {
+                        let a = self.ang[self.seg_before(i).unwrap()];
+                        self.x[i] = a + 0.5 * wrap(self.ang[i % self.n_seg()] - a);
+                    }
+                }
+                // Start tensions at the S9 values.
+                for i in 0..n {
+                    if self.unknown[i] == Unknown::Tension {
+                        self.x[i] = 0.0;
+                    }
+                }
+            }
+        }
         // Newton iteration converges much faster, but from a poor start it
         // can head for an unintended solution, so in that case fall back to
         // adjusting the knots one at a time until close.
         if self.solve_newton() {
             return;
         }
+        // The sweeps hold the angles of free ends fixed, updating them only
+        // after each sweep, as in S9.
         let mut newton_tries = 0;
+        // Where the curvature can't be continuous everywhere, the sweeps may
+        // not settle, so keep the best state seen.
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        let mut since_best = 0;
         for _ in 0..MAX_SWEEPS {
+            self.update_free();
+            self.frozen = true;
             let mut change: f64 = 0.0;
-            for i in self.interior() {
-                change = change.max(self.solve_knot(i));
+            for i in 0..n {
+                if self.unknown[i] != Unknown::None {
+                    change = change.max(self.solve_knot(i));
+                }
             }
-            self.end_rule();
+            self.frozen = false;
             if change < CONVERGED {
+                best = None;
                 break;
             }
             if change < NEWTON_HANDOFF && newton_tries < MAX_NEWTON_TRIES {
@@ -415,66 +699,164 @@ impl Solver {
                     return;
                 }
             }
+            let resid = self.consistent_residual();
+            if best.as_ref().is_none_or(|(r, _)| resid < *r) {
+                best = Some((resid, self.x.clone()));
+                since_best = 0;
+            } else {
+                since_best += 1;
+                if since_best >= MAX_STALLED_SWEEPS {
+                    break;
+                }
+            }
         }
-        // Make the segments consistent with the final angles.
+        if let Some((resid, x)) = best {
+            if resid < self.consistent_residual() {
+                self.x = x;
+            }
+        }
+        self.finish_segments();
+    }
+
+    /// Make the segments consistent with the final unknowns. A segment with
+    /// no acceptable solution there is solved without the checks. Failing
+    /// that, it keeps an earlier solution if it has one, or is straight, and
+    /// the solve is marked as inexact.
+    fn finish_segments(&mut self) {
+        self.inexact = false;
         for j in 0..self.n_seg() {
-            self.segments[j] = self.solve_segment(j).or(self.segments[j]);
+            let (alpha, beta, q0, q1) = self.end_params(j);
+            let seg = self
+                .solve_segment(j)
+                .or_else(|| Segment::solve_relaxed(alpha, beta, q0, q1));
+            self.inexact |= seg.is_none();
+            self.segments[j] = Some(seg.or(self.segments[j]).unwrap_or(LINE));
         }
     }
 
-    /// The knots whose angles are solved for, as opposed to set by the end
-    /// rule.
-    fn interior(&self) -> std::ops::Range<usize> {
-        if self.closed {
-            0..self.n
-        } else {
-            1..self.n.saturating_sub(1)
+    /// Whether some segment had no solution for the final unknowns, so that
+    /// it doesn't meet the tangents at its ends.
+    pub(crate) fn inexact(&self) -> bool {
+        self.inexact
+    }
+
+    /// The residual after solving all the segments for the current
+    /// unknowns, or infinity if some segment has no solution.
+    fn consistent_residual(&mut self) -> f64 {
+        match self.knot_errors() {
+            Some(_) => self.residual(),
+            None => f64::INFINITY,
         }
     }
 
-    /// The range of tangent angles at interior knot `i` for which both
-    /// adjacent segments stay well aligned, given the angles at the
-    /// neighboring knots, as the center and the ends.
-    fn knot_range(&self, i: usize) -> Option<(f64, f64, f64)> {
-        let n = self.n;
-        let (jp, jn) = (self.seg_before(i), i % self.n_seg());
-        let (ip, inx) = ((i + n - 1) % n, (i + 1) % n);
-        let lo_axis = self.ang[jp] - pole_axis(wrap(self.phi[ip] - self.ang[jp]));
-        let hi_axis = self.ang[jn] + pole_axis(wrap(self.ang[jn] - self.phi[inx]));
-        let diff = wrap(hi_axis - lo_axis);
-        let axis = lo_axis + 0.5 * diff;
-        let half = 0.5 * (PI - diff.abs());
-        (half >= 2.0 * ANGLE_MARGIN).then_some((
-            axis,
-            axis - half + ANGLE_MARGIN,
-            axis + half - ANGLE_MARGIN,
-        ))
+    /// The range of the unknown at knot `i`, as a center and the ends.
+    ///
+    /// For an angle, this is the range for which both adjacent segments stay
+    /// well aligned, given the angles at their other ends.
+    fn range(&self, i: usize) -> Option<(f64, f64, f64)> {
+        match self.unknown[i] {
+            Unknown::None => None,
+            Unknown::Tension => Some((0.5 * (TENSION_LO + TENSION_HI), TENSION_LO, TENSION_HI)),
+            Unknown::Angle => {
+                let (jp, jn) = (self.seg_before(i)?, self.seg_after(i)?);
+                let lo_axis = self.ang[jp] - pole_axis(self.end_params(jp).0);
+                let hi_axis = self.ang[jn] + pole_axis(self.end_params(jn).1);
+                let diff = wrap(hi_axis - lo_axis);
+                let axis = lo_axis + 0.5 * diff;
+                let half = 0.5 * (PI - diff.abs());
+                (half >= 2.0 * ANGLE_MARGIN).then_some((
+                    axis,
+                    axis - half + ANGLE_MARGIN,
+                    axis + half - ANGLE_MARGIN,
+                ))
+            }
+        }
     }
 
-    /// Adjust the angle at interior knot `i` so the curvature is continuous
-    /// there, returning the change in the angle.
+    /// Bring a value of the unknown at knot `i` into its range, wrapping
+    /// angles to the turn around the center.
+    fn clamp(&self, i: usize, x: f64, (axis, lo, hi): (f64, f64, f64)) -> f64 {
+        match self.unknown[i] {
+            Unknown::Angle => (axis + wrap(x - axis)).clamp(lo, hi),
+            _ => x.clamp(lo, hi),
+        }
+    }
+
+    /// If the unknown at knot `i` is a tension at an end of its range, which
+    /// end, as -1 or 1.
+    fn at_bound(&self, i: usize) -> Option<f64> {
+        (self.unknown[i] == Unknown::Tension
+            && (self.x[i] <= TENSION_LO || self.x[i] >= TENSION_HI))
+            .then(|| if self.x[i] <= TENSION_LO { -1.0 } else { 1.0 })
+    }
+
+    /// The jump in curvature at knot `i`, for the current segments, and its
+    /// scale as in [`Spline::residual`].
+    fn jump(&self, i: usize) -> Option<(f64, f64)> {
+        let (jp, jn) = (self.seg_before(i)?, self.seg_after(i)?);
+        let (sp, sn) = (self.segments[jp]?, self.segments[jn]?);
+        let (ka, kb) = (sn.k0 / self.len[jn], sp.k1 / self.len[jp]);
+        let scale = ka.abs() + kb.abs() + 1.0 / self.len[jn].min(self.len[jp]);
+        Some((ka - kb, scale))
+    }
+
+    /// Adjust the unknown at knot `i` so the curvature is continuous there,
+    /// returning the change in it.
     fn solve_knot(&mut self, i: usize) -> f64 {
-        let (jp, jn) = (self.seg_before(i), i % self.n_seg());
-        let Some((axis, lo, hi)) = self.knot_range(i) else {
+        let (Some(jp), Some(jn)) = (self.seg_before(i), self.seg_after(i)) else {
             return 0.0;
         };
-        let old = self.phi[i];
-        // The jump in curvature at the knot, which decreases with the angle.
+        let Some(range) = self.range(i) else {
+            return 0.0;
+        };
+        let (axis, lo, hi) = range;
+        let old = self.x[i];
         let f = |s: &mut Self, x: f64| -> Option<(f64, Segment, Segment)> {
-            s.phi[i] = x;
+            s.x[i] = x;
             let sp = s.solve_segment(jp)?;
             let sn = s.solve_segment(jn)?;
             Some((sn.k0 / s.len[jn] - sp.k1 / s.len[jp], sp, sn))
         };
-        let mut a = (axis + wrap(old - axis)).clamp(lo, hi);
+        let mut a = self.clamp(i, old, range);
         let mut fa = f(self, a);
         if fa.is_none() {
-            a = axis;
-            fa = f(self, a);
+            match self.unknown[i] {
+                Unknown::Angle => {
+                    a = axis;
+                    fa = f(self, a);
+                }
+                _ => {
+                    // Back off toward the S9 value, which usually has a
+                    // solution.
+                    for _ in 0..6 {
+                        a *= 0.5;
+                        fa = f(self, a);
+                        if fa.is_some() {
+                            break;
+                        }
+                    }
+                    if fa.is_none() {
+                        a = 0.0;
+                        fa = f(self, a);
+                    }
+                }
+            }
         }
         let Some((mut fa, sp, sn)) = fa else {
-            self.phi[i] = old;
+            self.x[i] = old;
             return 0.0;
+        };
+        // The jump decreases with the angle. For a tension, estimate the
+        // direction from a nearby value.
+        let slope = match self.unknown[i] {
+            Unknown::Angle => -1.0,
+            _ => {
+                let h = if a + 1e-4 <= hi { 1e-4 } else { -1e-4 };
+                match f(self, a + h) {
+                    Some((fh, ..)) => (fh - fa) * h.signum(),
+                    None => -1.0,
+                }
+            }
         };
         let mut best = (a, fa, sp, sn);
         let mut keep = |x: f64, (fx, sp, sn): (f64, Segment, Segment)| {
@@ -483,8 +865,8 @@ impl Solver {
             }
         };
         if fa.abs() > 1e-12 {
-            // Bracket outward from the current angle, with growing steps.
-            let dir = fa.signum();
+            // Bracket outward from the current value, with growing steps.
+            let dir = -fa.signum() * slope.signum();
             let mut step = 1e-3;
             let mut bracket = None;
             for _ in 0..14 {
@@ -543,119 +925,157 @@ impl Solver {
             }
         }
         let (x, _, sp, sn) = best;
-        self.phi[i] = x;
+        if self.unknown[i] == Unknown::Tension {
+            // A tension is often strongly coupled to the angle at the other
+            // end of its segment, so damp its changes, which keeps the sweeps
+            // from oscillating.
+            let x = old.clamp(lo, hi) + TENSION_DAMPING * (x - old.clamp(lo, hi));
+            self.x[i] = x;
+            self.segments[jp] = self.solve_segment(jp).or(Some(sp));
+            self.segments[jn] = self.solve_segment(jn).or(Some(sn));
+            return (x - old).abs();
+        }
+        self.x[i] = x;
         self.segments[jp] = Some(sp);
         self.segments[jn] = Some(sn);
         wrap(x - old).abs()
     }
 
-    /// Solve all the segments for the current angles, and return the jump
-    /// in curvature at each interior knot, with its scale as in
-    /// [`Spline::residual`].
+    /// Solve all the segments for the current unknowns, and return the jump
+    /// in curvature at each knot, with its scale, as `(0, 1)` at knots
+    /// without an unknown.
     fn knot_errors(&mut self) -> Option<Vec<(f64, f64)>> {
         for j in 0..self.n_seg() {
             self.segments[j] = Some(self.solve_segment(j)?);
         }
-        self.interior()
-            .map(|i| {
-                let (jp, jn) = (self.seg_before(i), i % self.n_seg());
-                let (sp, sn) = (self.segments[jp]?, self.segments[jn]?);
-                let (ka, kb) = (sn.k0 / self.len[jn], sp.k1 / self.len[jp]);
-                let scale = ka.abs() + kb.abs() + 1.0 / self.len[jn].min(self.len[jp]);
-                Some((ka - kb, scale))
+        (0..self.n)
+            .map(|i| match self.unknown[i] {
+                Unknown::None => Some((0.0, 1.0)),
+                _ => self.jump(i),
             })
             .collect()
     }
 
-    /// Try to solve for all the angles at once, by Newton iteration.
+    /// Try to solve for all the unknowns at once, by Newton iteration.
     ///
-    /// The jump in curvature at each knot depends only on the angles there
+    /// The jump in curvature at each knot depends only on the unknowns there
     /// and at the two neighboring knots, so the Jacobian is tridiagonal
     /// (cyclic for a closed spline). It's estimated by finite differences.
     ///
     /// Returns `false`, restoring the starting state, if this doesn't converge
     /// to a solution with every angle within its range.
     fn solve_newton(&mut self) -> bool {
-        let (phi0, segments0) = (self.phi.clone(), self.segments.clone());
+        if self.unknown.iter().all(|u| *u == Unknown::None) {
+            return self.knot_errors().is_some();
+        }
+        let (x0, segments0) = (self.x.clone(), self.segments.clone());
         let converged = self.newton_iterate() && self.in_ranges();
         if !converged {
-            (self.phi, self.segments) = (phi0, segments0);
+            (self.x, self.segments) = (x0, segments0);
         }
         converged
     }
 
-    /// Whether every interior angle is within its range.
+    /// Whether every angle is within its range.
     fn in_ranges(&self) -> bool {
-        self.interior().all(|i| {
-            self.knot_range(i).is_some_and(|(axis, lo, hi)| {
-                (lo..=hi).contains(&(axis + wrap(self.phi[i] - axis)))
-            })
+        (0..self.n).all(|i| {
+            self.unknown[i] != Unknown::Angle
+                || self.range(i).is_some_and(|(axis, lo, hi)| {
+                    (lo..=hi).contains(&(axis + wrap(self.x[i] - axis)))
+                })
         })
     }
 
     fn newton_iterate(&mut self) -> bool {
         const H: f64 = 1e-7;
-        let interior: Vec<usize> = self.interior().collect();
-        let m = interior.len();
+        let n = self.n;
         let Some(mut err) = self.knot_errors() else {
             return false;
         };
-        let norm = |e: &[(f64, f64)]| e.iter().fold(0.0f64, |a, (x, sc)| a.max(x.abs() / sc));
+        // The error, leaving out tensions held at the ends of their ranges.
+        let norm = |e: &[(f64, f64)], held: &[bool]| {
+            e.iter().zip(held).fold(
+                0.0f64,
+                |a, ((x, sc), h)| if *h { a } else { a.max(x.abs() / sc) },
+            )
+        };
         for _ in 0..MAX_NEWTON {
-            let e_norm = norm(&err);
-            if e_norm < NEWTON_CONVERGED {
-                return true;
-            }
             // Derivatives of the end curvatures of each segment, with respect
-            // to the angles at its start and end knots.
+            // to the unknowns at its start and end knots.
             let mut d = Vec::with_capacity(self.n_seg());
             for j in 0..self.n_seg() {
                 let base = self.segments[j].unwrap();
-                let alpha = wrap(self.phi[j] - self.ang[j]);
-                let beta = wrap(self.ang[j] - self.phi[(j + 1) % self.n]);
-                let (Some(s0), Some(s1)) = (
-                    Segment::solve(alpha + H, beta, Some(&base)),
-                    Segment::solve(alpha, beta - H, Some(&base)),
-                ) else {
-                    return false;
-                };
-                let inv = 1.0 / (H * self.len[j]);
-                d.push((
-                    (s0.k0 - base.k0) * inv,
-                    (s0.k1 - base.k1) * inv,
-                    (s1.k0 - base.k0) * inv,
-                    (s1.k1 - base.k1) * inv,
-                ));
+                let (i0, i1) = (j, (j + 1) % n);
+                let mut dk = [0.0; 4];
+                if let SegSpec::Curve(start, end) = self.specs[j] {
+                    let inv = 1.0 / (H * self.len[j]);
+                    for (side, (end, i)) in [(start, i0), (end, i1)].into_iter().enumerate() {
+                        if !end.uses_unknown() {
+                            continue;
+                        }
+                        let old = self.x[i];
+                        self.x[i] = old + H;
+                        let s = self.solve_segment(j);
+                        self.x[i] = old;
+                        let s = match s {
+                            Some(s) => s,
+                            None => return false,
+                        };
+                        dk[2 * side] = (s.k0 - base.k0) * inv;
+                        dk[2 * side + 1] = (s.k1 - base.k1) * inv;
+                    }
+                }
+                d.push(dk);
             }
             // The rows of the Jacobian: below, on and above the diagonal.
-            let (mut sub, mut diag, mut sup) = (vec![0.0; m], vec![0.0; m], vec![0.0; m]);
             // Rows are scaled to the errors' scales, to keep them comparable.
-            for (k, &i) in interior.iter().enumerate() {
-                let (jp, jn) = (self.seg_before(i), i % self.n_seg());
-                let sc = 1.0 / err[k].1;
-                let (_, dk1_start, _, dk1_end) = d[jp];
-                let (dk0_start, _, dk0_end, _) = d[jn];
-                sub[k] = -dk1_start * sc;
-                diag[k] = (dk0_start - dk1_end) * sc;
-                sup[k] = dk0_end * sc;
+            let (mut sub, mut diag, mut sup) = (vec![0.0; n], vec![1.0; n], vec![0.0; n]);
+            let mut rhs = vec![0.0; n];
+            let mut held = vec![false; n];
+            for i in 0..n {
+                if self.unknown[i] == Unknown::None {
+                    held[i] = true;
+                    continue;
+                }
+                let (jp, jn) = (self.seg_before(i).unwrap(), i % self.n_seg());
+                let sc = 1.0 / err[i].1;
+                let [_, dk1_start, _, dk1_end] = d[jp];
+                let [dk0_start, _, dk0_end, _] = d[jn];
+                let dg = (dk0_start - dk1_end) * sc;
+                // A tension at the end of its range stays there if Newton
+                // would take it further out.
+                if let Some(side) = self.at_bound(i) {
+                    if -err[i].0 * sc / dg * side >= 0.0 {
+                        held[i] = true;
+                        continue;
+                    }
+                }
+                sub[i] = -dk1_start * sc;
+                diag[i] = dg;
+                sup[i] = dk0_end * sc;
+                rhs[i] = -err[i].0 * sc;
             }
-            if !self.closed {
-                // Fold in the dependence of the end angles on their neighbors.
-                let last = self.n_seg() - 1;
-                let b0 = wrap(self.ang[0] - self.phi[1]);
-                diag[0] += sub[0] * -(2.0 * b0).cos();
-                let a1 = wrap(self.phi[self.n - 2] - self.ang[last]);
-                diag[m - 1] += sup[m - 1] * -(2.0 * a1).cos();
-                sub[0] = 0.0;
-                sup[m - 1] = 0.0;
+            let e_norm = norm(&err, &held);
+            if e_norm < NEWTON_CONVERGED {
+                return true;
             }
-            let rhs: Vec<f64> = err.iter().map(|(e, sc)| -e / sc).collect();
-            let step = if self.closed {
+            let step = if !self.closed {
+                solve_tridiagonal(&sub, &diag, &sup, &rhs)
+            } else if n >= 3 {
                 solve_cyclic(&sub, &diag, &sup, &rhs)
             } else {
-                solve_tridiagonal(&sub, &diag, &sup, &rhs)
+                // Two knots, each the neighbor of the other on both sides.
+                let (a, b) = (diag[0], sub[0] + sup[0]);
+                let (c, dd) = (sub[1] + sup[1], diag[1]);
+                let det = a * dd - b * c;
+                (det.abs() > 1e-300).then(|| {
+                    vec![
+                        (rhs[0] * dd - b * rhs[1]) / det,
+                        (a * rhs[1] - c * rhs[0]) / det,
+                    ]
+                })
             };
-            let Some(mut step) = step else {
+            let Some(mut step) = step.filter(|s| s.iter().all(|v| v.is_finite())) else {
                 return false;
             };
             let max_step = step.iter().fold(0.0f64, |a, x| a.max(x.abs()));
@@ -664,15 +1084,19 @@ impl Solver {
                     .for_each(|x| *x *= MAX_NEWTON_STEP / max_step);
             }
             // Backtrack until the error decreases.
-            let phi_base = self.phi.clone();
+            let x_base = self.x.clone();
             let mut lambda = 1.0;
             loop {
-                for (k, &i) in interior.iter().enumerate() {
-                    self.phi[i] = phi_base[i] + lambda * step[k];
+                for i in 0..n {
+                    if self.unknown[i] != Unknown::None {
+                        self.x[i] = x_base[i] + lambda * step[i];
+                        if self.unknown[i] == Unknown::Tension {
+                            self.x[i] = self.x[i].clamp(TENSION_LO, TENSION_HI);
+                        }
+                    }
                 }
-                self.end_rule();
                 if let Some(e) = self.knot_errors() {
-                    if norm(&e) < e_norm {
+                    if norm(&e, &held) < e_norm {
                         err = e;
                         break;
                     }
@@ -680,6 +1104,8 @@ impl Solver {
                 lambda *= 0.5;
                 if lambda < 1e-3 {
                     // Stalled, which is expected at the limit of precision.
+                    self.x = x_base;
+                    let _ = self.knot_errors();
                     return e_norm < NEWTON_STALLED;
                 }
             }
@@ -691,18 +1117,18 @@ impl Solver {
         false
     }
 
-    /// The largest relative jump in curvature at an interior knot.
-    fn residual(&self) -> f64 {
+    /// The largest relative jump in curvature at a knot with an unknown,
+    /// leaving out tensions at the ends of their ranges.
+    pub(crate) fn residual(&self) -> f64 {
         let mut resid: f64 = 0.0;
-        for i in self.interior() {
-            let (jp, jn) = (self.seg_before(i), i % self.n_seg());
-            let (Some(sp), Some(sn)) = (&self.segments[jp], &self.segments[jn]) else {
-                return f64::INFINITY;
-            };
-            let ka = sn.k0 / self.len[jn];
-            let kb = sp.k1 / self.len[jp];
-            let scale = ka.abs() + kb.abs() + 1.0 / self.len[jn].min(self.len[jp]);
-            resid = resid.max((ka - kb).abs() / scale);
+        for i in 0..self.n {
+            if self.unknown[i] == Unknown::None || self.at_bound(i).is_some() {
+                continue;
+            }
+            match self.jump(i) {
+                Some((jump, scale)) => resid = resid.max(jump.abs() / scale),
+                None => return f64::INFINITY,
+            }
         }
         resid
     }

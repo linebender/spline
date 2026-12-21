@@ -85,7 +85,7 @@ fn soft_clamp_inv(y: f64) -> f64 {
 }
 
 /// The value of `ln q` at an end, given the arm length and tangent angle.
-fn arm_to_ln_q(l: f64, th: f64) -> f64 {
+pub(crate) fn arm_to_ln_q(l: f64, th: f64) -> f64 {
     let lu = (l * arm_scale(th)).max(1e-26).ln();
     soft_clamp(K * lu + CK * lu.max(0.0).powi(3))
 }
