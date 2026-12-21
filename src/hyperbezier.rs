@@ -404,11 +404,16 @@ impl HyperbezParams {
         };
         edges.push(s0);
         let mut stack = ArrayVec::<(f64, f64), 64>::new();
-        for w in cuts.windows(2) {
+        let n_windows = cuts.len() - 1;
+        for (i, w) in cuts.windows(2).enumerate() {
+            // Edges still to come from later windows, at least one each.
+            let reserve = n_windows - 1 - i;
             stack.push((w[0], w[1]));
             while let Some((a, b)) = stack.pop() {
-                // Leave room so the final edge can always be pushed.
-                if edges.len() + stack.len() + 2 >= MAX_EDGES || stack.is_full() || ok(a, b) {
+                // Only subdivide if there's room for all the edges to come.
+                let full = edges.len() + stack.len() + reserve + 2 > MAX_EDGES
+                    || stack.remaining_capacity() < 2;
+                if full || ok(a, b) {
                     edges.push(b);
                 } else {
                     let m = 0.5 * (a + b);

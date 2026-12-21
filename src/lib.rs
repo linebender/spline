@@ -10,7 +10,9 @@
 //! [Spiro]: https://github.com/raphlinus/spiro
 //! [research spline]: https://github.com/raphlinus/spline-research
 
+mod handles;
 pub mod hyperbezier;
 mod render;
 
+pub use handles::Handles;
 pub use hyperbezier::{HyperbezParams, Hyperbezier};
