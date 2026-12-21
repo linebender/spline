@@ -469,6 +469,23 @@ pub(crate) struct Solver {
     free: Vec<[f64; 2]>,
     frozen: bool,
     inexact: bool,
+    /// The tension rule for curve segments with no unknown angle.
+    pub(crate) fixed_tension: FixedTension,
+}
+
+/// The tension rule for the automatic ends of curve segments whose angles
+/// are all fixed: those with no automatic smooth point at either end.
+///
+/// This is an experiment, to compare the two rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FixedTension {
+    /// The S9 rules, as for segments whose angles are solved for.
+    #[default]
+    S9,
+    /// The denominator is 1 at both ends, in the normalized gauge, as for
+    /// an Euler spiral. A tension solved for at a smooth point next to a
+    /// placed handle is an offset from 1.
+    Euler,
 }
 
 impl Solver {
@@ -505,6 +522,7 @@ impl Solver {
             free: vec![[0.0; 2]; n_seg],
             frozen: false,
             inexact: false,
+            fixed_tension: FixedTension::S9,
         };
         for i in 0..n {
             let (Some(jp), Some(jn)) = (solver.seg_before(i), solver.seg_after(i)) else {
@@ -567,9 +585,13 @@ impl Solver {
             End::Angle(a) | End::Handle { angle: a, .. } | End::Tension(a) => Some(a),
             End::Free => self.frozen.then(|| self.free[j][side]),
         };
+        let euler =
+            self.fixed_tension == FixedTension::Euler && start != End::Knot && end != End::Knot;
         let q = |e: End, i: usize| match e {
             End::Handle { ln_q, .. } => Tension::Fixed(ln_q.exp()),
+            End::Tension(_) if euler => Tension::Fixed(self.x[i].exp()),
             End::Tension(_) => Tension::Scaled(self.x[i].exp()),
+            _ if euler => Tension::Fixed(1.0),
             _ => Tension::S9,
         };
         let alpha = angle(start, j, 0).map(|a| wrap(a - self.ang[j]));

@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "spline-demo",
+      "runtimeExecutable": "trunk",
+      "runtimeArgs": ["serve", "demo/index.html", "--release", "--port", "8087"],
+      "port": 8087
+    }
+  ]
+}

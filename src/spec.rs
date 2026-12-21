@@ -5,7 +5,7 @@ use kurbo::{BezPath, ParamCurve, Point, Vec2};
 use serde_::{Deserialize, Serialize};
 
 use crate::handles::arm_to_ln_q;
-use crate::spline::{wrap, End, SegSpec, Solver, Unknown};
+use crate::spline::{wrap, End, FixedTension, SegSpec, Solver, Unknown};
 use crate::{HyperbezParams, Hyperbezier};
 
 /// An imperative description of a spline path.
@@ -83,6 +83,8 @@ impl Element {
 pub struct SplineSpec {
     elements: Vec<Element>,
     is_closed: bool,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    fixed_tension: FixedTension,
     #[cfg_attr(feature = "serde", serde(skip))]
     state: State,
 }
@@ -163,6 +165,17 @@ impl SplineSpec {
         self.state.solved = false;
     }
 
+    /// The tension rule for curve segments whose angles are all fixed.
+    pub fn fixed_tension(&self) -> FixedTension {
+        self.fixed_tension
+    }
+
+    /// Set the tension rule for curve segments whose angles are all fixed.
+    pub fn set_fixed_tension(&mut self, rule: FixedTension) {
+        self.fixed_tension = rule;
+        self.state.solved = false;
+    }
+
     /// The segments of the last solve, one for each element after the
     /// [`MoveTo`](Element::MoveTo).
     ///
@@ -204,6 +217,7 @@ impl SplineSpec {
         let closed = self.is_closed;
         let attempt = |warm: bool| {
             let mut solver = Solver::new(&knots, closed, specs.clone())?;
+            solver.fixed_tension = self.fixed_tension;
             // Start from the last solution where the knots still match, even
             // if what's solved for at them has changed.
             let warm = warm && self.state.angles.len() == knots.len();

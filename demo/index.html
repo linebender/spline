@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Hyperbezier spline demos</title>
+    <link data-trunk rel="rust" data-bin="spline-demo" />
+    <style>
+      body {
+        margin: 0;
+        font-family: system-ui, sans-serif;
+        font-size: 14px;
+        background: #f4f4f2;
+        color: #222;
+      }
+      #app {
+        outline: none;
+        padding: 12px;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 8px;
+      }
+      button {
+        font: inherit;
+        padding: 3px 10px;
+        border: 1px solid #999;
+        border-radius: 4px;
+        background: white;
+        cursor: pointer;
+      }
+      button.active {
+        background: #2a5db0;
+        border-color: #2a5db0;
+        color: white;
+      }
+      .group {
+        display: flex;
+        gap: 4px;
+        align-items: center;
+      }
+      .status {
+        color: #555;
+        font-variant-numeric: tabular-nums;
+      }
+      .help {
+        color: #555;
+        margin: 0 0 8px 0;
+      }
+      #canvas {
+        background: white;
+        border: 1px solid #ccc;
+        display: block;
+        touch-action: none;
+        user-select: none;
+      }
+      .curve {
+        fill: none;
+        stroke: #111;
+        stroke-width: 2;
+      }
+      .comb {
+        fill: none;
+        stroke: #d58;
+        stroke-width: 0.75;
+        opacity: 0.8;
+      }
+      .handle {
+        stroke: #2a5db0;
+        stroke-width: 1;
+      }
+      .handle.auto {
+        stroke-dasharray: 3 3;
+      }
+      .hpt {
+        fill: #2a5db0;
+        stroke: none;
+      }
+      .hpt.auto {
+        fill: none;
+        stroke: #2a5db0;
+        stroke-width: 1.5;
+      }
+      .firstbar {
+        stroke: #111;
+        stroke-width: 2.5;
+      }
+      .fill {
+        fill: #111;
+        stroke: none;
+      }
+      .knot {
+        fill: white;
+        stroke: #111;
+        stroke-width: 1.5;
+      }
+      .knot.smooth {
+        fill: #3a3;
+        stroke: #161;
+      }
+      .knot.corner {
+        fill: #e93;
+        stroke: #852;
+      }
+      .sel {
+        stroke: #d00 !important;
+        stroke-width: 2.5 !important;
+      }
+    </style>
+  </head>
+  <body></body>
+</html>
