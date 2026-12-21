@@ -239,6 +239,8 @@ fn test_curves() -> Vec<(&'static str, HyperbezParams)> {
         ("cusp start q0=1e-4", curve(1e-4, 1.0, 1.0, 1.0)),
         ("flat start q0=20", curve(20.0, 1.0, 1.0, 1.0)),
         ("mixed s-curve", curve(0.05, 5.0, 0.5, -2.0)),
+        ("s-curve euler 1..-3", HyperbezParams::euler(1.0, -3.0)),
+        ("s-curve q 4,0.5", curve(4.0, 0.5, 0.0, -1.0)),
     ]
 }
 
@@ -1064,6 +1066,11 @@ fn study_crate() {
             .collect();
         let ktime = t.elapsed().as_secs_f64();
         let kcount: usize = kurbo_out.iter().map(|c| c.len()).sum();
+        let ocount: usize = curves
+            .iter()
+            .map(|hb| bezpath_cubics(&kurbo::fit_to_bezpath_opt(hb, tol)).len())
+            .sum();
+        print!("opt {ocount:4}  ");
         println!(
             "tol {tol:.0e}  crate: {count:4} cubics {:8.1} µs worst {worst:.2}   fit_to_bezpath: {kcount:4} cubics {:8.1} µs",
             time * 1e6,
@@ -1082,7 +1089,11 @@ fn study_tangent() {
         println!("== {name}  (turn {:.3})", p.total_turn());
         for (loc_name, loc) in [("start", 0.0f64), ("middle", 0.5), ("end", 1.0)] {
             print!("  {loc_name:6}");
-            for method in [MidMethod::ArcLength, MidMethod::Tangent] {
+            for method in [
+                MidMethod::ArcLength,
+                MidMethod::Tangent,
+                MidMethod::TangentS,
+            ] {
                 let mut errs = vec![];
                 let mut n_ok = 0;
                 let mut h: f64 = 0.5;
@@ -1114,7 +1125,11 @@ fn study_tangent() {
     println!("-- full render over the test set");
     let curves = render_curves();
     for tol in [1e-2, 1e-3, 1e-4, 1e-5, 1e-6] {
-        for method in [MidMethod::ArcLength, MidMethod::Tangent] {
+        for method in [
+            MidMethod::ArcLength,
+            MidMethod::Tangent,
+            MidMethod::TangentS,
+        ] {
             let reps = 20;
             let t = Instant::now();
             let mut out = vec![];
@@ -1180,6 +1195,64 @@ fn main() {
         "greedy" => study_greedy(),
         "crate" => study_crate(),
         "tangent" => study_tangent(),
+        "bench" => {
+            let curves: Vec<spline::Hyperbezier> = render_curves()
+                .into_iter()
+                .map(|(_, p)| {
+                    spline::Hyperbezier::from_points_params(
+                        p,
+                        Point::ZERO,
+                        p.integrate(1.0).to_point(),
+                    )
+                })
+                .collect();
+            let reps: usize = std::env::var("REPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(200);
+            for tol in [1e-2, 1e-4, 1e-6] {
+                let t = std::time::Instant::now();
+                let mut n = 0;
+                for _ in 0..reps {
+                    for hb in &curves {
+                        n += hb.cubics(tol).len();
+                    }
+                }
+                let per_curve = t.elapsed().as_secs_f64() / (reps * curves.len()) as f64;
+                println!(
+                    "tol {tol:.0e}: {:.2} µs/curve, {} cubics/curve",
+                    per_curve * 1e6,
+                    n as f64 / (reps * curves.len()) as f64
+                );
+            }
+        }
+        "vsopt" => {
+            let curves = render_curves();
+            for tol in [1e-2, 1e-4, 1e-6] {
+                let (mut a_tot, mut o_tot, mut worst) = (0, 0, 0.0f64);
+                for (name, p) in &curves {
+                    let hb = spline::Hyperbezier::from_points_params(
+                        *p,
+                        Point::ZERO,
+                        p.integrate(1.0).to_point(),
+                    );
+                    let cubics = hb.cubics(tol);
+                    worst = worst.max(path_err(p, &cubics, 1000) / tol);
+                    let a = cubics.len();
+                    let o = bezpath_cubics(&kurbo::fit_to_bezpath_opt(&hb, tol)).len();
+                    a_tot += a;
+                    o_tot += o;
+                    if std::env::var("VERBOSE").is_ok() && a > o {
+                        println!(
+                            "  tol {tol:.0e} {name:22} turn {:6.2} infl {:5}  crate {a} opt {o}",
+                            p.total_turn(),
+                            p.inflection().is_some()
+                        );
+                    }
+                }
+                println!("tol {tol:.0e} crate {a_tot} opt {o_tot} worst {worst:.3}");
+            }
+        }
         "under" => {
             use kurbo::ParamCurveNearest;
             let mut curves = render_curves();

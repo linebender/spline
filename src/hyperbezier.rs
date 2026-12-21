@@ -361,6 +361,19 @@ impl HyperbezParams {
     /// There are also cuts at the inflection point and at the points nearest
     /// the singularities.
     pub(crate) fn panel_edges(&self, s0: f64, s1: f64, edges: &mut ArrayVec<f64, MAX_EDGES>) {
+        self.panel_edges_with(s0, s1, SING_RATIO, MAX_PANEL_TURN, edges);
+    }
+
+    /// Panel edges with the given singularity distance ratio and maximum
+    /// turning per panel; see [`SING_RATIO`] and [`MAX_PANEL_TURN`].
+    pub(crate) fn panel_edges_with(
+        &self,
+        s0: f64,
+        s1: f64,
+        sing_ratio: f64,
+        max_turn: f64,
+        edges: &mut ArrayVec<f64, MAX_EDGES>,
+    ) {
         let len = s1 - s0;
         let min_w = MIN_PANEL * len;
         let sings = self.singularities();
@@ -385,9 +398,9 @@ impl HyperbezParams {
                 return true;
             }
             let c = 0.5 * (a + b);
-            let r2 = (SING_RATIO * hw).powi(2);
+            let r2 = (sing_ratio * hw).powi(2);
             sings.iter().all(|&(x, y)| (c - x).powi(2) + y * y >= r2)
-                && (self.theta(b) - self.theta(a)).abs() <= MAX_PANEL_TURN
+                && (self.theta(b) - self.theta(a)).abs() <= max_turn
         };
         edges.push(s0);
         let mut stack = ArrayVec::<(f64, f64), 64>::new();

@@ -4,11 +4,15 @@
 //! ends of its section of the curve. The two remaining degrees of freedom, the
 //! arm lengths, are chosen so that the cubic's `t = 0.5` point lies on the
 //! curve, at a point where the curve's tangent is parallel to the cubic's
-//! there. That point is found by Newton iteration on the arc length,
-//! with a bracketing search as backup. When no such point exists (as with
-//! nearly parabolic sections), the arc length midpoint of the section is
-//! used instead. The error then scales as the sixth power of the section
-//! length, or the fifth power with the fallback.
+//! there. Within a section that doesn't span the inflection, the arm lengths
+//! are eliminated using the position condition, and the point is found by
+//! Newton iteration on the arc length, with a bracketing search as backup.
+//! When no such point exists (as with nearly parabolic sections), the arc
+//! length midpoint of the section is used instead. Across the inflection the
+//! end tangents may be nearly parallel, making that elimination
+//! ill-conditioned, so the arm lengths and the point are solved for together.
+//! The error scales as the sixth power of the section length, or the fifth
+//! power with the fallback.
 //!
 //! The error of each candidate cubic is estimated by measuring the distance
 //! from a set of probe points on the curve to the cubic. Besides probes at
@@ -16,8 +20,7 @@
 //! and geometrically spaced probes toward ends near a singularity of the
 //! curvature, where the error concentrates.
 //!
-//! Sections are cut at the inflection point, if any, and greedily made as
-//! long as the tolerance allows.
+//! Sections are greedily made as long as the tolerance allows.
 //!
 //! To make all this cheap, the position of the curve is first represented as
 //! a piecewise Chebyshev polynomial over quadrature panels, so that every
@@ -33,8 +36,10 @@ use crate::hyperbezier::{HyperbezParams, Hyperbezier, MAX_EDGES};
 /// Degree of the Chebyshev interpolant of the unit tangent on each panel.
 const CHEB_N: usize = 16;
 
-/// Maximum turning angle of a section before it is subdivided up front.
-const MAX_SECTION_TURN: f64 = 1.5;
+/// Maximum turning angle of a section.
+///
+/// Beyond this, a cubic may loop, and the error probes can't be trusted.
+const MAX_SECTION_TURN: f64 = 2.5;
 
 /// Points at which the error of a candidate cubic is probed.
 ///
@@ -59,6 +64,9 @@ const MAX_PROBES: usize = 64;
 /// Accept a cubic when its probed error is below this fraction of the
 /// tolerance, to allow for probes slightly underestimating the true error.
 const SAFETY: f64 = 0.85;
+
+/// Relative precision of the search for the longest section within tolerance.
+const SEARCH_PRECISION: f64 = 0.1;
 
 /// The shortest section (as a fraction of arc length) that will be subdivided.
 const MIN_SECTION: f64 = 1e-9;
@@ -145,8 +153,14 @@ pub(crate) struct DenseCurve {
 
 impl DenseCurve {
     pub(crate) fn new(params: &HyperbezParams) -> Self {
+        // Coarser than the panels used for quadrature, as Chebyshev
+        // interpolation of this degree is still accurate to about 1e-13.
+        Self::with_panels(params, 2.5, 1.0)
+    }
+
+    pub(crate) fn with_panels(params: &HyperbezParams, sing_ratio: f64, max_turn: f64) -> Self {
         let mut edges = ArrayVec::<f64, MAX_EDGES>::new();
-        params.panel_edges(0.0, 1.0, &mut edges);
+        params.panel_edges_with(0.0, 1.0, sing_ratio, max_turn, &mut edges);
         let mut panels = Vec::with_capacity(edges.len() - 1);
         let mut z = Vec2::ZERO;
         for w in edges.windows(2) {
@@ -203,7 +217,8 @@ fn probe_dist(c: &CubicBez, d: &kurbo::QuadBez, z: Point, mut t: f64) -> f64 {
     for _ in 0..8 {
         let db = d.eval(t).to_vec2();
         let t_new = (t + (z - c.eval(t)).dot(db) / db.hypot2()).clamp(0.0, 1.0);
-        let done = (t_new - t).abs() < 1e-9;
+        // The distance is stationary at the foot point, so this is plenty.
+        let done = (t_new - t).abs() < 1e-5;
         t = t_new;
         if done {
             break;
@@ -215,16 +230,23 @@ fn probe_dist(c: &CubicBez, d: &kurbo::QuadBez, z: Point, mut t: f64) -> f64 {
 /// The section fraction at which the blended parameter reaches `phi`.
 ///
 /// The blended parameter is the average of the arc length fraction and the
-/// fraction of the section's turning angle. The section must not contain an
-/// inflection, so that it is monotonic.
+/// fraction of the section's turning angle.
 fn solve_blend(params: &HyperbezParams, s0: f64, s1: f64, phi: f64) -> f64 {
     let h = s1 - s0;
     let th0 = params.theta(s0);
-    let dth = params.theta(s1) - th0;
-    if dth.abs() < 1e-9 {
+    let infl = params.inflection().filter(|&si| si > s0 && si < s1);
+    // Turning accumulated from s0, as a total variation of the angle.
+    let tv = |s: f64| match infl {
+        Some(si) if s > si => {
+            (params.theta(si) - th0).abs() + (params.theta(s) - params.theta(si)).abs()
+        }
+        _ => (params.theta(s) - th0).abs(),
+    };
+    let total = tv(s1);
+    if total < 1e-9 {
         return phi;
     }
-    let f = |s: f64| 0.5 * ((s - s0) / h + (params.theta(s) - th0) / dth) - phi;
+    let f = |s: f64| 0.5 * ((s - s0) / h + tv(s) / total) - phi;
     let (mut lo, mut hi) = (s0, s1);
     let mut s = s0 + phi * h;
     for _ in 0..40 {
@@ -234,12 +256,13 @@ fn solve_blend(params: &HyperbezParams, s0: f64, s1: f64, phi: f64) -> f64 {
         } else {
             hi = s;
         }
-        let df = 0.5 * (1.0 / h + params.curvature(s) / dth);
+        let df = 0.5 * (1.0 / h + params.curvature(s).abs() / total);
         let mut next = s - fv / df;
         if !(next > lo && next < hi) {
             next = 0.5 * (lo + hi);
         }
-        let done = (next - s).abs() < 1e-7 * h;
+        // Probe placement needn't be precise.
+        let done = (next - s).abs() < 1e-3 * h;
         s = next;
         if done {
             break;
@@ -268,6 +291,9 @@ pub enum MidMethod {
     /// at `t = 0.5`, found by Newton iteration from the arc length midpoint
     /// (falling back to it if the iteration fails).
     Tangent,
+    /// As `Tangent`, but sections may span the inflection point, solving the
+    /// full system for both arm lengths and the matched point at once.
+    TangentS,
 }
 
 /// Solve for the point at which the curve's tangent is parallel to the
@@ -382,6 +408,68 @@ fn tangent_match_cubic(
     finish(s)
 }
 
+/// Solve the full midpoint G1 system for arm lengths `a`, `b` and the matched
+/// arc length `s` together:
+///
+/// - position: `(p0 + p3) / 2 + 3/8 (a u - b v) = C(s)`
+/// - tangent: `(2 (p3 - p0) - a u - b v) × T(s) = 0`
+///
+/// Unlike eliminating the arms from the position equations alone, this stays
+/// well-posed when the end tangents are parallel, as across an inflection.
+#[allow(clippy::too_many_arguments)]
+fn solve_full(
+    params: &HyperbezParams,
+    dense: &DenseCurve,
+    p0: Point,
+    p3: Point,
+    u: Vec2,
+    v: Vec2,
+    s0: f64,
+    s1: f64,
+) -> Option<(CubicBez, f64)> {
+    let h = s1 - s0;
+    let mid = p0.midpoint(p3);
+    let dd = 2.0 * (p3 - p0);
+    let chord = (p3 - p0).hypot();
+    let (mut a, mut b, mut s) = (chord / 3.0, chord / 3.0, 0.5 * (s0 + s1));
+    for _ in 0..20 {
+        let z = dense.eval(s).to_point();
+        let t = Vec2::from_angle(params.theta(s));
+        let w = dd - a * u - b * v;
+        let f12 = mid + 0.375 * (a * u - b * v) - z;
+        let f3 = w.cross(t);
+        // Jacobian columns, (x, y, tangent condition).
+        let ja = (0.375 * u, -u.cross(t));
+        let jb = (-0.375 * v, -v.cross(t));
+        let js = (-t, params.curvature(s) * w.dot(t));
+        let det3 = |c0: (Vec2, f64), c1: (Vec2, f64), c2: (Vec2, f64)| {
+            c0.0.x * (c1.0.y * c2.1 - c1.1 * c2.0.y) - c1.0.x * (c0.0.y * c2.1 - c0.1 * c2.0.y)
+                + c2.0.x * (c0.0.y * c1.1 - c0.1 * c1.0.y)
+        };
+        let det = det3(ja, jb, js);
+        if det.abs() <= 1e-300 || det.is_nan() {
+            return None;
+        }
+        let rhs = (-f12, -f3);
+        let da = det3(rhs, jb, js) / det;
+        let db = det3(ja, rhs, js) / det;
+        let ds = det3(ja, jb, rhs) / det;
+        a += da;
+        b += db;
+        s += ds;
+        if !(s > s0 && s < s1) || !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        if ds.abs() < 1e-9 * h && da.abs().max(db.abs()) < 1e-9 * chord {
+            if !(a > 0.0 && b > 0.0) {
+                return None;
+            }
+            return Some((CubicBez::new(p0, p0 + a * u, p3 - b * v, p3), (s - s0) / h));
+        }
+    }
+    None
+}
+
 /// Fit a cubic to the section `[s0, s1]`, returning it, its estimated error,
 /// and whether the preferred midpoint method succeeded.
 fn fit_section_with(
@@ -397,11 +485,19 @@ fn fit_section_with(
     let p3 = at(1.0);
     let u = Vec2::from_angle(params.theta(s0));
     let v = Vec2::from_angle(params.theta(s1));
+    let spans_inflection = params.inflection().is_some_and(|si| si > s0 && si < s1);
     let tangent = match method {
         MidMethod::ArcLength => None,
-        MidMethod::Tangent => tangent_match_cubic(params, dense, z0, p3, u, v, s0, s1),
+        MidMethod::TangentS if spans_inflection => solve_full(params, dense, z0, p3, u, v, s0, s1),
+        MidMethod::Tangent | MidMethod::TangentS => {
+            tangent_match_cubic(params, dense, z0, p3, u, v, s0, s1)
+        }
     };
     let ok = tangent.is_some() || method == MidMethod::ArcLength;
+    if spans_inflection && tangent.is_none() {
+        // No fallback across an inflection; the caller will shrink the section.
+        return (CubicBez::new(z0, z0, p3, p3), f64::INFINITY, false);
+    }
     let mut probe_pts = ArrayVec::<(f64, Point), MAX_PROBES>::new();
     for &t in &PROBES {
         probe_pts.push((t, at(t)));
@@ -454,15 +550,6 @@ fn fit_section_with(
     let arc =
         || midpoint_cubic(z0, p3, u, v, at(0.5)).unwrap_or_else(|| parabola_cubic(z0, p3, u, v));
     let (c, err) = match (method, tangent) {
-        (MidMethod::Tangent, Some((tc, um))) => {
-            let ac = arc();
-            let (te, ae) = (probe_err(&tc, um), probe_err(&ac, 0.5));
-            if te <= ae {
-                (tc, te)
-            } else {
-                (ac, ae)
-            }
-        }
         (_, Some((tc, um))) => (tc, probe_err(&tc, um)),
         (_, None) => {
             let ac = arc();
@@ -521,33 +608,26 @@ pub mod experimental {
     }
 }
 
-/// Section boundaries: the inflection point (where the midpoint construction
-/// can't work), and enough further breaks to bound the turning of each section.
-fn section_breaks(params: &HyperbezParams) -> ArrayVec<f64, 16> {
-    let mut cuts = ArrayVec::<f64, 4>::new();
-    cuts.push(0.0);
-    cuts.extend(params.inflection());
-    cuts.push(1.0);
-    cuts.sort_unstable_by(f64::total_cmp);
+/// Section boundaries: the ends, and optionally the inflection point.
+fn section_breaks(params: &HyperbezParams, cut_inflection: bool) -> ArrayVec<f64, 3> {
     let mut breaks = ArrayVec::new();
     breaks.push(0.0);
-    for w in cuts.windows(2) {
-        let turn = (params.theta(w[1]) - params.theta(w[0])).abs();
-        // Each cut adds at most a few breaks given realistic turning; cap
-        // so the array cannot overflow for pathological (looping) curves.
-        let n = (turn / MAX_SECTION_TURN).ceil().clamp(1.0, 4.0) as usize;
-        for i in 1..=n {
-            let s = if i == n {
-                w[1]
-            } else {
-                w[0] + (w[1] - w[0]) * (i as f64 / n as f64)
-            };
-            if s > *breaks.last().unwrap() {
-                breaks.push(s);
-            }
-        }
+    if cut_inflection {
+        breaks.extend(params.inflection());
     }
+    breaks.push(1.0);
     breaks
+}
+
+/// Total turning (variation of the tangent angle) over `[s0, s1]`.
+fn turning(params: &HyperbezParams, s0: f64, s1: f64) -> f64 {
+    match params.inflection().filter(|&si| si > s0 && si < s1) {
+        Some(si) => {
+            (params.theta(si) - params.theta(s0)).abs()
+                + (params.theta(s1) - params.theta(si)).abs()
+        }
+        None => (params.theta(s1) - params.theta(s0)).abs(),
+    }
 }
 
 /// Render the normalized curve to cubics, calling `f` for each.
@@ -563,38 +643,73 @@ fn render_normalized(
     let dense = DenseCurve::new(params);
     let target = SAFETY * tol;
     let mut z0 = Point::ZERO;
-    for w in section_breaks(params).windows(2) {
+    for w in section_breaks(params, method != MidMethod::TangentS).windows(2) {
         let (big_a, big_b) = (w[0], w[1]);
         let mut s = big_a;
         let mut h_guess = big_b - big_a;
         while s < big_b {
             let mut h = h_guess.min(big_b - s);
-            let mut accepted: Option<(f64, CubicBez)> = None;
-            // Grow or shrink the section using the h⁶ error scaling, keeping
-            // the longest section that meets the tolerance.
+            // The longest accepted section (with its cubic and log error) and
+            // the shortest rejected one.
+            let mut accepted: Option<(f64, CubicBez, f64)> = None;
+            let mut rejected: Option<(f64, f64)> = None;
+            // Search for the longest section that meets the tolerance, using
+            // the h⁶ error scaling to make steps.
             for _ in 0..40 {
                 let s1 = if s + h >= big_b { big_b } else { s + h };
+                let h_try = s1 - s;
+                let turn = turning(params, s, s1);
+                if turn > MAX_SECTION_TURN && h_try > MIN_SECTION {
+                    if rejected.is_none_or(|r| h_try < r.0) {
+                        rejected = Some((h_try, f64::INFINITY));
+                    }
+                    h = h_try * (0.95 * MAX_SECTION_TURN / turn).max(0.3);
+                    if let Some((ha, _, _)) = accepted {
+                        h = h.max(0.5 * (ha + h_try));
+                    }
+                    continue;
+                }
                 let (c, err, ok) = fit_section_with(params, &dense, z0, s, s1, method);
                 stats(ok);
-                let ratio = (0.9 * target / err.max(1e-300)).powf(1.0 / 6.0);
-                if err <= target || h < MIN_SECTION {
-                    accepted = Some((s1 - s, c));
-                    if s1 == big_b || ratio < 1.05 {
+                let lerr = err.max(1e-300).ln();
+                if err <= target || h_try < MIN_SECTION {
+                    if accepted.is_none_or(|a| h_try > a.0) {
+                        accepted = Some((h_try, c, lerr));
+                    }
+                    if s1 == big_b || h_try < MIN_SECTION {
                         break;
                     }
-                    let h2 = (h * ratio.min(2.0)).min(big_b - s);
-                    if h2 <= h {
-                        break;
-                    }
-                    h = h2;
-                } else if accepted.is_some() {
-                    // Growing overshot; keep the last accepted section.
-                    break;
-                } else {
-                    h *= ratio.clamp(0.3, 0.9);
+                } else if rejected.is_none_or(|r| h_try < r.0) {
+                    rejected = Some((h_try, lerr));
                 }
+                let lt = target.ln();
+                h = match (accepted, rejected) {
+                    (Some((ha, _, ea)), Some((hr, er))) => {
+                        if hr / ha < 1.0 + SEARCH_PRECISION {
+                            break;
+                        }
+                        // Interpolate log error against log length, staying
+                        // well inside the bracket.
+                        let (la, lr) = (ha.ln(), hr.ln());
+                        let x = if er > ea { (lt - ea) / (er - ea) } else { 0.5 };
+                        (la + x.clamp(0.2, 0.8) * (lr - la)).exp()
+                    }
+                    (Some((ha, _, ea)), None) => {
+                        let grow = ((lt - ea) / 6.0).exp();
+                        if grow < 1.0 + SEARCH_PRECISION {
+                            // Predicted to be within precision of the longest.
+                            break;
+                        }
+                        ha * grow.min(2.0)
+                    }
+                    (None, Some((hr, er))) => hr * ((lt - er) / 6.0).exp().clamp(0.3, 0.9),
+                    (None, None) => unreachable!(),
+                }
+                .min(big_b - s);
             }
-            let (h_acc, c) = accepted.unwrap_or_else(|| {
+            let next_guess =
+                accepted.map(|a| a.0 * ((target.ln() - a.2) / 6.0).exp().clamp(1.0, 2.0));
+            let (h_acc, c) = accepted.map(|a| (a.0, a.1)).unwrap_or_else(|| {
                 // Not expected, but guarantee progress.
                 let s1 = (s + h).min(big_b);
                 (s1 - s, fit_section(params, &dense, z0, s, s1, method).0)
@@ -605,7 +720,7 @@ fn render_normalized(
             if big_b - s < 1e-12 {
                 s = big_b;
             }
-            h_guess = h_acc;
+            h_guess = next_guess.unwrap_or(h_acc);
         }
     }
 }
@@ -653,7 +768,7 @@ impl Hyperbezier {
         render_normalized(
             self.params(),
             accuracy / len,
-            MidMethod::Tangent,
+            MidMethod::TangentS,
             |_, _, c| {
                 let mut c = a * c;
                 if first {
@@ -693,6 +808,36 @@ mod tests {
             err = err.max(d.sqrt());
         }
         err
+    }
+
+    #[test]
+    #[ignore]
+    fn dense_panel_sweep() {
+        for (ratio, turn) in [
+            (4.0, 0.5),
+            (3.0, 0.75),
+            (2.5, 1.0),
+            (2.0, 1.0),
+            (2.0, 1.5),
+            (1.5, 1.5),
+            (1.5, 2.0),
+        ] {
+            let mut rng = Rng::new(10);
+            let (mut worst, mut panels) = (0.0f64, 0);
+            for _ in 0..300 {
+                let p = random_params_in(&mut rng, -10.0, 5.0);
+                let dense = DenseCurve::with_panels(&p, ratio, turn);
+                panels += dense.panels.len();
+                for i in 0..=200 {
+                    let s = i as f64 / 200.0;
+                    worst = worst.max((dense.eval(s) - p.integrate(s)).hypot());
+                }
+            }
+            println!(
+                "ratio {ratio} turn {turn}: mean panels {:.1} worst err {worst:.1e}",
+                panels as f64 / 300.0
+            );
+        }
     }
 
     #[test]
@@ -791,6 +936,19 @@ mod stress_tests {
                         .map(|c| c.nearest(z, 1e-13).distance_sq)
                         .fold(f64::INFINITY, f64::min);
                     err = err.max(d.sqrt());
+                }
+                // Also from the cubics to the curve, to catch bulges or loops.
+                let samples: Vec<Point> = (0..=4000).map(|i| hb.eval(i as f64 / 4000.0)).collect();
+                for c in &cubics {
+                    for j in 0..=50 {
+                        let z = c.eval(j as f64 / 50.0);
+                        let d = samples
+                            .iter()
+                            .map(|q| (*q - z).hypot2())
+                            .fold(f64::INFINITY, f64::min);
+                        // Sampling the curve adds error up to half the spacing.
+                        err = err.max(d.sqrt() - 0.5 * hb.arc_length() / 4000.0);
+                    }
                 }
                 let r = err / tol;
                 total += 1;
