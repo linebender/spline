@@ -10,11 +10,13 @@
 //! [Spiro]: https://github.com/raphlinus/spiro
 //! [research spline]: https://github.com/raphlinus/spline-research
 
-mod hyperbezier;
-mod simple_spline;
+mod handles;
+pub mod hyperbezier;
+mod render;
+mod spec;
 mod spline;
-mod util;
 
-pub use crate::spline::{Element, Segment, Spline, SplineSpec};
-pub use hyperbezier::{HyperBezier, ThetaParams};
-pub use simple_spline::SimpleSpline;
+pub use handles::Handles;
+pub use hyperbezier::{HyperbezParams, Hyperbezier};
+pub use spec::{Element, SplineSpec};
+pub use spline::{FixedTension, Spline};
